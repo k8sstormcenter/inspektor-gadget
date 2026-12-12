@@ -1,0 +1,323 @@
+// Copyright 2026 The Inspektor Gadget authors
+// SPDX-License-Identifier: Apache-2.0
+
+package fullruntime
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
+)
+
+// sharedReadbackFixture publishes slot 0 (cgroup 0xc0) over a fake whose
+// route anchor and binding record the test writes; revisions answer with
+// what commit() says, then runErr (a lost reply).
+type sharedReadbackFixture struct {
+	*sharedCommanderFixture
+	bindings  *sharedFakeBytesMap
+	readErr   error // the route map's next reads fail
+	scope     uint64
+	committed []uint32 // objects of the revisions the fake committed
+	// commit: whether the next revision commits; afterCommit runs after it.
+	commit      bool
+	afterCommit func()
+}
+
+type sharedFailingMap struct {
+	inner sharedBytesMap
+	err   *error
+}
+
+func (m *sharedFailingMap) LookupBytes(key interface{}) ([]byte, error) {
+	if *m.err != nil {
+		return nil, *m.err
+	}
+	return m.inner.LookupBytes(key)
+}
+
+// setRoute writes slot 0's route anchor (ACTIVE) and its binding record:
+// the ACTIVE record (generation parity) names object at objectGeneration.
+func (f *sharedReadbackFixture) setRoute(generation uint64, object uint32, objectGeneration uint64) {
+	le := binary.LittleEndian
+	raw := make([]byte, sharedProductRouteAnchorBytes)
+	le.PutUint64(raw[8:], 0xc0)
+	le.PutUint64(raw[16:], f.scope)
+	le.PutUint64(raw[24:], generation)
+	record := uint32((generation - 1) % 2)
+	le.PutUint32(raw[52:], record)
+	le.PutUint32(raw[56:], sharedClassAudit)
+	le.PutUint32(raw[60:], sharedRouteActive)
+	f.routes.set(0, raw)
+	b := make([]byte, sharedBindingRecordsOffset+2*sharedSnapshotBytes)
+	o := sharedBindingRecordsOffset + int(record)*sharedSnapshotBytes + sharedSnapshotTicketsOffset
+	le.PutUint64(b[o+16:], objectGeneration)
+	le.PutUint32(b[o+28:], object)
+	f.bindings.set(0, b)
+}
+
+func (f *sharedReadbackFixture) generation() uint64 {
+	raw, _ := f.routes.LookupBytes(uint32(0))
+	return binary.LittleEndian.Uint64(raw[24:])
+}
+
+func newSharedReadbackFixture(t *testing.T) *sharedReadbackFixture {
+	t.Helper()
+	f := &sharedReadbackFixture{sharedCommanderFixture: newSharedCommanderFixture(t), bindings: &sharedFakeBytesMap{}}
+	f.cmd.routes = &sharedFailingMap{inner: f.routes, err: &f.readErr}
+	f.cmd.bindings = f.bindings
+	le := binary.LittleEndian
+	f.fakes["opaque_real_route_publish"].respond = func(r []byte) uint32 {
+		body := r[sharedProductHeaderBytes:]
+		object, objectGeneration := le.Uint32(body[64:]), le.Uint64(body[24:])
+		if le.Uint64(body[16:]) == 0 { // first publication
+			f.scope = le.Uint64(body[8:])
+			f.setRoute(1, object, objectGeneration)
+			return sharedProductOK
+		}
+		if f.commit {
+			f.setRoute(f.generation()+1, object, objectGeneration)
+			f.committed = append(f.committed, object)
+			if f.afterCommit != nil {
+				f.afterCommit()
+			}
+		}
+		return sharedProductOK
+	}
+	policy, _ := sharedCompiledTestPolicy(t)
+	if code, err := f.cmd.publishFirst(t.Context(), 0, 0xc0, policy, SharedInitIdentity{TGID: 1, StartTicks: 1, MountNS: 1}); err != nil || code != sharedProductOK {
+		t.Fatalf("publish: %d %v", code, err)
+	}
+	return f
+}
+
+func (f *sharedReadbackFixture) held(object uint32) bool {
+	f.cmd.mu.Lock()
+	defer f.cmd.mu.Unlock()
+	return f.cmd.used[object]
+}
+
+func (f *sharedReadbackFixture) record() productSlot {
+	f.cmd.mu.Lock()
+	defer f.cmd.mu.Unlock()
+	return *f.cmd.slots[0]
+}
+
+// TestProductCommanderRevisionReadback: a revision whose reply is lost, or
+// whose context ends while the command runs, is decided by the route read
+// back: committed (generation expected+1 with the staged object) is
+// recorded as an OK revision; not committed (generation unchanged) releases
+// the object and says so; undecidable keeps the object held.
+func TestProductCommanderRevisionReadback(t *testing.T) {
+	policy, _ := sharedCompiledTestPolicy(t)
+	lost := errors.New("reply lost")
+
+	t.Run("lost reply after commit", func(t *testing.T) {
+		f := newSharedReadbackFixture(t)
+		first := f.record().object
+		f.commit = true
+		f.fakes["opaque_real_route_publish"].runErr = lost
+		code, err := f.cmd.revise(t.Context(), 0, 0xc0, policy)
+		// Before the read-back the committed object was discarded (not
+		// held) and the record stayed on the first object.
+		r := f.record()
+		if err != nil || code != sharedProductOK || len(f.committed) != 1 || r.object != f.committed[0] || r.object == first || !f.held(f.committed[0]) || r.pending != nil {
+			t.Fatalf("committed revision with a lost reply: %d %v; record object %d (first %d), committed %v held %v",
+				code, err, r.object, first, f.committed, len(f.committed) == 1 && f.held(f.committed[0]))
+		}
+	})
+	t.Run("lost reply without commit", func(t *testing.T) {
+		f := newSharedReadbackFixture(t)
+		first := f.record().object
+		f.fakes["opaque_real_route_publish"].runErr = lost
+		_, err := f.cmd.revise(t.Context(), 0, 0xc0, policy)
+		if !errors.Is(err, lost) || !errors.Is(err, ErrSharedRevisionNotCommitted) || errors.Is(err, errSharedPublishUnknown) {
+			t.Fatalf("uncommitted revision: %v", err)
+		}
+		f.cmd.mu.Lock()
+		used := len(f.cmd.used)
+		f.cmd.mu.Unlock()
+		if r := f.record(); r.object != first || r.pending != nil || used != 1 {
+			t.Fatalf("record %+v, %d objects held (want only the first)", r, used)
+		}
+	})
+	t.Run("read-back failure", func(t *testing.T) {
+		f := newSharedReadbackFixture(t)
+		f.commit = true
+		f.fakes["opaque_real_route_publish"].runErr = lost
+		f.afterCommit = func() { f.readErr = errors.New("route map unreadable") }
+		_, err := f.cmd.revise(t.Context(), 0, 0xc0, policy)
+		var unknown *ErrSharedPublishUnknown
+		if !errors.As(err, &unknown) || unknown.Slot != 0 || unknown.Cgroup != 0xc0 || unknown.Scope != f.scope ||
+			unknown.From != sharedClassAudit || unknown.To != policy.Class || !errors.Is(err, lost) {
+			t.Fatalf("undecidable revision: %+v %v", unknown, err)
+		}
+		r := f.record()
+		if r.pending == nil || r.pending.object != f.committed[0] || !f.held(f.committed[0]) || r.object == f.committed[0] {
+			t.Fatalf("record %+v: the possibly live object must stay held, pending", r)
+		}
+	})
+	t.Run("foreign object at the next generation", func(t *testing.T) {
+		f := newSharedReadbackFixture(t)
+		f.commit = true
+		f.fakes["opaque_real_route_publish"].runErr = lost
+		f.afterCommit = func() { f.setRoute(f.generation(), 99, 1) }
+		if _, err := f.cmd.revise(t.Context(), 0, 0xc0, policy); !errors.Is(err, errSharedPublishUnknown) {
+			t.Fatalf("expected+1 naming another object: %v", err)
+		}
+	})
+	t.Run("context cancelled mid-command", func(t *testing.T) {
+		f := newSharedReadbackFixture(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		f.commit = true
+		f.afterCommit = cancel
+		code, err := f.cmd.revise(ctx, 0, 0xc0, policy)
+		if err != nil || code != sharedProductOK {
+			t.Fatalf("revision committed while its context ended: %d %v", code, err)
+		}
+		if r := f.record(); r.object != f.committed[0] {
+			t.Fatalf("record %+v, committed %v", r, f.committed)
+		}
+	})
+}
+
+// TestProductCommanderRevisionPendingResolved: an undecidable revision's
+// object is resolved by the slot's next revise or withdraw (recorded when
+// the route committed it, released when not), and released by its recycle.
+func TestProductCommanderRevisionPendingResolved(t *testing.T) {
+	policy, _ := sharedCompiledTestPolicy(t)
+	lost := errors.New("reply lost")
+	// undecided leaves a pending object; committed says whether the
+	// kernel committed it.
+	undecided := func(t *testing.T, committed bool) (*sharedReadbackFixture, uint32) {
+		f := newSharedReadbackFixture(t)
+		start := f.generation()
+		f.commit = true
+		f.fakes["opaque_real_route_publish"].runErr = lost
+		f.afterCommit = func() { f.readErr = errors.New("route map unreadable") }
+		if _, err := f.cmd.revise(t.Context(), 0, 0xc0, policy); !errors.Is(err, errSharedPublishUnknown) {
+			t.Fatalf("undecidable revision: %v", err)
+		}
+		object := f.committed[0]
+		f.readErr, f.commit, f.afterCommit, f.committed = nil, false, nil, nil
+		f.fakes["opaque_real_route_publish"].runErr = nil
+		if !committed {
+			f.setRoute(start, f.record().object, 1)
+		}
+		return f, object
+	}
+	for _, committed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("withdraw committed=%v", committed), func(t *testing.T) {
+			f, object := undecided(t, committed)
+			first := f.record().object
+			if code, err := f.cmd.withdraw(t.Context(), 0, 0xc0); err != nil || code != sharedProductOK {
+				t.Fatalf("withdraw: %d %v", code, err)
+			}
+			r := f.record()
+			switch {
+			case r.pending != nil:
+				t.Fatalf("withdraw left %+v pending", r.pending)
+			case committed && (r.object != object || !f.held(object)):
+				t.Fatalf("committed pending object %d not recorded: %+v", object, r)
+			case !committed && (r.object != first || f.held(object)):
+				t.Fatalf("uncommitted pending object %d not released: %+v", object, r)
+			}
+		})
+		t.Run(fmt.Sprintf("revise committed=%v", committed), func(t *testing.T) {
+			f, object := undecided(t, committed)
+			first := f.record().object
+			// The record when the next revision publishes: the pending
+			// object was resolved before anything was staged.
+			var before productSlot
+			f.commit = true
+			f.afterCommit = func() { before = f.record() }
+			if code, err := f.cmd.revise(t.Context(), 0, 0xc0, policy); err != nil || code != sharedProductOK {
+				t.Fatalf("next revise: %d %v", code, err)
+			}
+			want := first
+			if committed {
+				want = object
+			}
+			if r := f.record(); before.pending != nil || before.object != want || r.pending != nil || r.object != f.committed[0] {
+				t.Fatalf("record at the next publish %+v (want object %d), after %+v", before, want, r)
+			}
+		})
+	}
+	t.Run("still undecidable", func(t *testing.T) {
+		f, object := undecided(t, true)
+		f.readErr = errors.New("route map unreadable")
+		staged := len(f.fakes["opaque_real_policy_stage"].requests)
+		if _, err := f.cmd.revise(t.Context(), 0, 0xc0, policy); !errors.Is(err, errSharedPublishUnknown) {
+			t.Fatalf("revise over an undecidable pending object: %v", err)
+		}
+		if n := len(f.fakes["opaque_real_policy_stage"].requests); n != staged || !f.held(object) {
+			t.Fatalf("staged %d, pending object held %v", n-staged, f.held(object))
+		}
+	})
+	t.Run("recycle", func(t *testing.T) {
+		f, object := undecided(t, true)
+		f.routes.set(0, make([]byte, sharedProductRouteAnchorBytes)) // FREE
+		if code, err := f.cmd.recycle(t.Context(), 0); err != nil || code != sharedProductOK {
+			t.Fatalf("recycle: %d %v", code, err)
+		}
+		f.cmd.mu.Lock()
+		used, orphans := len(f.cmd.used), len(f.cmd.orphans)
+		f.cmd.mu.Unlock()
+		if f.held(object) || used != 0 || orphans != 0 {
+			t.Fatalf("recycle kept %d objects (%d orphans), pending %d held %v", used, orphans, object, f.held(object))
+		}
+	})
+}
+
+// TestSharedUndecidableRevisionLatches: an undecidable revision makes the
+// binding terminal, as an unconfirmed first publication does: the next
+// Publish is refused (ErrSharedBindingWithdrawn) without a revise.
+func TestSharedUndecidableRevisionLatches(t *testing.T) {
+	sharedEnableQualification(t)
+	cmd := &sharedFakeCommander{routeState: SharedRouteState{Cgroup: 61, Scope: 7, Generation: 1, Class: 2, Phase: sharedRouteActive}}
+	p, _ := newTestProductPublisher(cmd, &sharedFakeThreads{})
+	host := &sharedFakeNativeHost{manifest: sharedCandidateFakeManifest()}
+	n, err := StartNode(WithSharedNodeQualification(t.Context(), host.qualification(
+		func(operators.GadgetContext) (SharedRoutePublisher, error) { return p, nil })), sharedQualifiedConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	installSharedPinTest(n)
+	t.Cleanup(func() { _ = n.StopNode(context.Background()) })
+	s, err := n.Bind(t.Context(), SharedBindingConfig{
+		CgroupID: 61, InitHostPID: 1,
+		Acquire: func(context.Context) (BindingLease, error) { return &sharedTestLease{}, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := SharedBindingPolicy{Class: 2, Fallback: 2, Rules: 1}
+	if _, err := s.Publish(t.Context(), policy); err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	cmd.reviseErr = &ErrSharedPublishUnknown{Slot: 0, Cgroup: 61, Scope: 7, From: 2, To: 2, Err: fmt.Errorf("lost: %w", errSharedPublishUnknown)}
+	if _, err := s.Publish(t.Context(), policy); !errors.Is(err, errSharedPublishUnknown) {
+		t.Fatalf("undecidable revise: %v", err)
+	}
+	revises := 0
+	for _, c := range cmd.log() {
+		if c == "revise" {
+			revises++
+		}
+	}
+	if _, err := s.Publish(t.Context(), policy); !errors.Is(err, ErrSharedBindingWithdrawn) {
+		t.Fatalf("publish after an undecidable revise: %v, want ErrSharedBindingWithdrawn", err)
+	}
+	after := 0
+	for _, c := range cmd.log() {
+		if c == "revise" {
+			after++
+		}
+	}
+	if after != revises {
+		t.Fatal("a latched binding issued another revise")
+	}
+}

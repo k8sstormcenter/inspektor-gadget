@@ -107,18 +107,42 @@ type productSlot struct {
 	uid, rootRole uint64 // the published policy's identity (revisions keep it)
 	object        uint32 // the ACTIVE record's object
 	stale         []uint32
+	// pending is a revision's object whose outcome the read-back could not
+	// decide (ErrSharedPublishUnknown): still held (c.used), resolved by the
+	// slot's next revise or withdraw, released by its recycle.
+	pending *productPending
+}
+
+// productPending is what a revision's read-back needs to decide it later.
+type productPending struct {
+	object               uint32
+	generation, expected uint64 // the object's staged generation; the route's before the request
+	from, to             uint32 // the route's class before the request; the requested class
 }
 
 // sharedProductInvariant is a command's -1: an undo that failed; the
 // command's outcome is unknown.
 const sharedProductInvariant = ^uint32(0)
 
-// errSharedPublishUnknown: a first publication whose outcome could not be
-// confirmed (lost reply or failed undo) and whose route read back is not
-// this node's committed route, or unreadable. The slot is latched: its
-// object stays held and the route is never withdrawn or reused before node
-// teardown (reported Degraded, PublishUnconfirmed).
-var errSharedPublishUnknown = errors.New("first publication outcome unknown")
+// errSharedPublishUnknown: a publication whose outcome could not be
+// confirmed (lost reply or failed undo) and whose route read back is
+// undecidable: unreadable, or matching neither the committed nor the
+// unchanged route. A first publication's slot is latched: its object stays
+// held and the route is never withdrawn or reused before node teardown
+// (reported Degraded, PublishUnconfirmed). A revision's (update's) unknown
+// outcome comes only from such an undecidable read-back: its object stays
+// held (productSlot.pending) until the slot's next revise or withdraw reads
+// the route back again, or its recycle releases it.
+var errSharedPublishUnknown = errors.New("publication outcome unknown")
+
+// ErrSharedRevisionNotCommitted wraps a revision's command error (a lost
+// reply, a cancelled context, a failed undo) when the route read back proves
+// the kernel did not commit it: the route still holds the previous
+// generation, and the staged object was released.
+var ErrSharedRevisionNotCommitted = errors.New("revision not committed")
+
+// sharedRouteActive is SE_ROUTE_ACTIVE.
+const sharedRouteActive = 2
 
 // ErrSharedPublishUnknown is the typed errSharedPublishUnknown (it wraps it
 // and the cause, so errors.Is on either still holds). Scope is the route
@@ -126,11 +150,16 @@ var errSharedPublishUnknown = errors.New("first publication outcome unknown")
 // kernel committed it, carries it in its events. It is NOT a confirmed
 // scope: a caller may use it only to tombstone the binding's late events
 // on unbind, never to attribute one (the outcome stays unknown).
+//
+// From and To are the route's execution class before the request and the
+// class it asked for (sharedClassAudit, sharedClassStrict): a revision's
+// route holds one of the two. From is 0 for a first publication (no route).
 type ErrSharedPublishUnknown struct {
-	Slot   uint32
-	Cgroup uint64
-	Scope  uint64
-	Err    error
+	Slot     uint32
+	Cgroup   uint64
+	Scope    uint64
+	From, To uint32
+	Err      error
 }
 
 func (e *ErrSharedPublishUnknown) Error() string { return e.Unwrap().Error() }
@@ -570,7 +599,7 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 		cause = fmt.Errorf("invariant code %d", int32(code))
 	}
 	return code, &ErrSharedPublishUnknown{
-		Slot: slot, Cgroup: cgroup, Scope: scope,
+		Slot: slot, Cgroup: cgroup, Scope: scope, To: compiled.Class,
 		Err: fmt.Errorf("publish slot %d (route read back %+v): %w: %w", slot, route.State, cause, errSharedPublishUnknown),
 	}
 }
@@ -593,6 +622,9 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 	// UID and its root role; either change is terminal.
 	if compiled.UID != record.uid || compiled.RootRole != record.rootRole {
 		return 0, fmt.Errorf("revision changes the policy UID or root role: %w", ErrSharedNativeUnavailable)
+	}
+	if err := c.resolvePending(ctx, slot, cgroup, record); err != nil {
+		return 0, err
 	}
 	route, err := c.productRoute(slot)
 	if err != nil {
@@ -646,6 +678,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 	c.clearRevision(slot, false)
 	defer c.settle(object)
 	if imageHandle == 0 && sharedPolicyUsesImage(policy.Source) {
+		// Not committed: no publish yet (FromImage without a sealed image).
 		c.discard(context.WithoutCancel(ctx), object)
 		return 0, fmt.Errorf("revise slot %d (FromImage policy): %w: the binding has no sealed image set", slot, ErrSharedImageIndexUnavailable)
 	}
@@ -659,6 +692,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 	if !strictward {
 		// Audit -> Strict encodes in recensus, with the deciding token.
 		if body, err = sharedProductPublishBody(fields); err != nil {
+			// Not committed: no publish yet (body encoding).
 			c.discard(context.WithoutCancel(ctx), object)
 			return 0, err
 		}
@@ -670,10 +704,12 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 	// untracked), so the old token would not catch it.
 	recensus := func() (uint32, error) {
 		if census, err = c.census(ctx, slot, cgroup); err != nil {
+			// Not committed: census only: before the first publish, or after a publish that returned RETRY/BUSY with no error.
 			c.discard(context.WithoutCancel(ctx), object)
 			return 0, fmt.Errorf("revise slot %d: class-change census: %w", slot, err)
 		}
 		if !census.Eligible() {
+			// Not committed: census only: before the first publish, or after a publish that returned RETRY/BUSY with no error.
 			c.discard(context.WithoutCancel(ctx), object)
 			refusal := &SharedClassChangeTaintedError{Slot: slot, Census: census}
 			c.classRefusals.set(slot, record.scope, refusal)
@@ -681,6 +717,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 		}
 		fields.token = census.TaintSequence
 		if body, err = sharedProductPublishBody(fields); err != nil {
+			// Not committed: census only: before the first publish, or after a publish that returned RETRY/BUSY with no error.
 			c.discard(context.WithoutCancel(ctx), object)
 			return 0, err
 		}
@@ -708,6 +745,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 		if err == nil && code == sharedProductTainted && strictward {
 			// The commit's K3 check: the taint sequence moved after the
 			// census, or the cell is stale. Nothing was committed.
+			// Not committed: TAINTED with no error: a refusal, BPF undid it.
 			c.discard(context.WithoutCancel(ctx), object)
 			refusal := &SharedClassChangeTaintedError{Slot: slot, Census: census, Kernel: true}
 			c.classRefusals.set(slot, record.scope, refusal)
@@ -728,6 +766,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 					}
 					continue
 				}
+				// Not committed: after RETRY/BUSY with no error; drop_retired never commits a route.
 				c.discard(context.WithoutCancel(ctx), object)
 				if derr != nil {
 					return code, derr
@@ -747,6 +786,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 				// the last-good route kept.
 				if c.clock().Before(deadline) {
 					if werr := c.wait(ctx, backoff); werr != nil {
+						// Not committed: after BUSY with no error; wait only sleeps.
 						c.discard(context.WithoutCancel(ctx), object)
 						return code, werr
 					}
@@ -758,29 +798,146 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 					}
 					continue
 				}
+				// Not committed: after BUSY with no error, past the drain deadline.
 				c.discard(context.WithoutCancel(ctx), object)
 				refusal := fmt.Errorf("class change of route slot %d: the route did not drain within %s: %w", slot, c.drainTimeout(), ErrSharedRevisionDraining)
 				c.classRefusals.set(slot, record.scope, refusal)
 				return code, refusal
 			}
 		}
-		c.discard(context.WithoutCancel(ctx), object)
-		return code, err
+		if err == nil && code != sharedProductInvariant {
+			// Not committed: a refusal code with no error, never INVARIANT: BPF undid it.
+			c.discard(context.WithoutCancel(ctx), object)
+			return code, err
+		}
+		// Outcome unknown (lost reply, cancelled context, failed undo):
+		// the route read back decides, as for a first publication.
+		pending := &productPending{object: object, generation: generation, expected: fields.generationExpected, from: route.State.Class, to: compiled.Class}
+		outcome, readErr := c.revisionOutcome(slot, cgroup, record.scope, pending)
+		cause := err
+		if cause == nil {
+			cause = fmt.Errorf("invariant code %d", int32(code))
+		}
+		switch outcome {
+		case revisionCommitted:
+		case revisionNotCommitted:
+			c.discard(context.WithoutCancel(ctx), object)
+			return code, fmt.Errorf("revise slot %d: %w: %w", slot, cause, ErrSharedRevisionNotCommitted)
+		default:
+			// The object may be live: keep it held until a later
+			// revise, withdraw or recycle resolves it.
+			c.mu.Lock()
+			record.pending = pending
+			c.mu.Unlock()
+			return code, &ErrSharedPublishUnknown{
+				Slot: slot, Cgroup: cgroup, Scope: record.scope, From: pending.from, To: pending.to,
+				Err: fmt.Errorf("revise slot %d: %w: %w", slot, errors.Join(cause, readErr), errSharedPublishUnknown),
+			}
+		}
+		break
 	}
+	c.commitRevision(ctx, slot, record, object)
+	return sharedProductOK, nil
+}
+
+// commitRevision records a committed revision: object becomes the record's
+// ACTIVE object, the previous one stale.
+func (c *productCommander) commitRevision(ctx context.Context, slot uint32, record *productSlot, object uint32) {
 	// Any committed revision clears the route's class-change refusal: the
 	// route now carries the desired state, so no switch is pending (a
 	// drained-out Strict -> Audit followed by a return to Strict commits a
 	// same-class revision and must not leave ExecModeSwitchDraining).
 	c.classRefusals.set(slot, record.scope, nil)
 	c.clearRevision(slot, true)
-	code := uint32(sharedProductOK)
 	c.mu.Lock()
 	previous := record.object
 	record.object = object
 	record.stale = append(record.stale, previous)
 	c.mu.Unlock()
 	c.releaseStale(ctx, slot, record)
-	return code, nil
+}
+
+// Outcomes of a revision's route read-back.
+const (
+	revisionUnknown = iota
+	revisionCommitted
+	revisionNotCommitted
+)
+
+// sharedSnapshotTicketsOffset is the offset of se_snapshot.tickets[0];
+// se_pin_ticket holds object_generation at 16 and object_slot at 28.
+const sharedSnapshotTicketsOffset = 56
+
+// revisionOutcome reads the route back after a revision whose outcome is
+// unknown (the command was joined, so nothing is still in flight). The
+// route's generation tells: the kernel commits a revision only while the
+// binding's generation equals the request's generation_expected and sets
+// it to exactly expected+1, the account lock serializes the slot's
+// revisions, and the route's scope is the one this commander minted, so
+// no other request can have produced expected+1. That is why, without the
+// bindings map (unit fixtures; live wiring always sets it), the generation
+// alone decides. With it, the ACTIVE record's ticket must also name the
+// staged object (object and generation), else the outcome is unknown.
+func (c *productCommander) revisionOutcome(slot uint32, cgroup, scope uint64, p *productPending) (int, error) {
+	route, err := c.productRoute(slot)
+	if err != nil {
+		return revisionUnknown, err
+	}
+	s := route.State
+	if s.Phase != sharedRouteActive || s.Scope != scope || s.Cgroup != cgroup {
+		return revisionUnknown, fmt.Errorf("route read back %+v", s)
+	}
+	switch s.Generation {
+	case p.expected:
+		return revisionNotCommitted, nil
+	case p.expected + 1:
+		if c.bindings == nil {
+			return revisionCommitted, nil
+		}
+		raw, err := c.bindings.LookupBytes(slot)
+		if err != nil {
+			return revisionUnknown, err
+		}
+		o := sharedBindingRecordsOffset + int(s.Record&1)*sharedSnapshotBytes + sharedSnapshotTicketsOffset
+		if len(raw) < o+32 {
+			return revisionUnknown, fmt.Errorf("binding record is %d bytes", len(raw))
+		}
+		if binary.LittleEndian.Uint64(raw[o+16:]) == p.generation && binary.LittleEndian.Uint32(raw[o+28:]) == p.object {
+			return revisionCommitted, nil
+		}
+	}
+	return revisionUnknown, fmt.Errorf("route read back %+v", s)
+}
+
+// resolvePending decides a revision left unknown: committed records it,
+// not committed releases its object; still undecidable keeps it and
+// returns the unknown outcome again.
+func (c *productCommander) resolvePending(ctx context.Context, slot uint32, cgroup uint64, record *productSlot) error {
+	c.mu.Lock()
+	p := record.pending
+	c.mu.Unlock()
+	if p == nil {
+		return nil
+	}
+	outcome, err := c.revisionOutcome(slot, cgroup, record.scope, p)
+	switch outcome {
+	case revisionUnknown:
+		return &ErrSharedPublishUnknown{
+			Slot: slot, Cgroup: cgroup, Scope: record.scope, From: p.from, To: p.to,
+			Err: fmt.Errorf("slot %d: earlier revision: %w: %w", slot, err, errSharedPublishUnknown),
+		}
+	case revisionCommitted:
+		c.mu.Lock()
+		record.pending = nil
+		c.mu.Unlock()
+		c.commitRevision(ctx, slot, record, p.object)
+	default:
+		c.mu.Lock()
+		record.pending = nil
+		c.mu.Unlock()
+		c.discard(context.WithoutCancel(ctx), p.object)
+	}
+	return nil
 }
 
 // releaseStale releases the objects of retired records that are no longer
@@ -903,6 +1060,10 @@ func (c *productCommander) withdraw(ctx context.Context, slot uint32, cgroup uin
 	if record == nil {
 		return 0, fmt.Errorf("withdraw slot %d: no product route published by this node", slot)
 	}
+	// An earlier revision's unknown outcome is decided first (while the
+	// route is still ACTIVE); one still undecidable stays held, and the
+	// slot's recycle releases it.
+	_ = c.resolvePending(ctx, slot, cgroup, record)
 	code, err := c.control.run(ctx, "opaque_real_route_withdraw", sharedProductWithdrawBody(cgroup, record.scope, slot))
 	if err == nil && code == sharedProductOK {
 		// The binding is withdrawn: no switch is pending on its route.
@@ -926,6 +1087,12 @@ func (c *productCommander) recycle(ctx context.Context, slot uint32) (uint32, er
 	var stale []uint32
 	if record != nil {
 		record.stale = append(record.stale, record.object)
+		if record.pending != nil {
+			// Both records are FREE: the pending object is pinned by
+			// none (release refuses one that still is).
+			record.stale = append(record.stale, record.pending.object)
+			record.pending = nil
+		}
 		stale = c.takeStaleLocked(record)
 	}
 	c.mu.Unlock()
