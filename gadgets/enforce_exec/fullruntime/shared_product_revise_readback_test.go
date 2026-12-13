@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
 )
@@ -381,10 +382,11 @@ func TestProductCommanderCancelledReplyStands(t *testing.T) {
 	})
 }
 
-// TestProductCommanderPendingObjectDrains: a slot's undecidable revision
-// holds its object until the slot's withdraw or recycle frees it, so
-// another slot's stage finding no free object is refused retryably, not
-// terminally.
+// TestProductCommanderPendingObjectDrains: an undecidable revision's
+// object may be the live route's of a latched binding, so it counts as
+// freeable (a retryable stage refusal) only once its slot is withdrawn and
+// its recycle is next; before that, another slot's stage finding no free
+// object is refused terminally.
 func TestProductCommanderPendingObjectDrains(t *testing.T) {
 	policy, compiled := sharedCompiledTestPolicy(t)
 	f := newSharedReadbackFixture(t)
@@ -394,7 +396,6 @@ func TestProductCommanderPendingObjectDrains(t *testing.T) {
 	if _, err := f.cmd.revise(t.Context(), 0, 0xc0, policy); !errors.Is(err, errSharedPublishUnknown) {
 		t.Fatalf("undecidable revision: %v", err)
 	}
-	f.readErr = nil
 	pending := f.committed[0]
 	// Every other object is held by a live route: only the pending one can
 	// be freed.
@@ -407,8 +408,16 @@ func TestProductCommanderPendingObjectDrains(t *testing.T) {
 		f.cmd.used[i] = true
 	}
 	f.cmd.mu.Unlock()
+	if _, _, err := f.cmd.stage(t.Context(), compiled); err == nil || errors.Is(err, ErrSharedRetryableRefusal) {
+		t.Fatalf("stage while object %d is pending on a live slot: %v, want terminal", pending, err)
+	}
+	// The withdraw cannot resolve it (the route stays unreadable) but
+	// withdraws the route: the recycle frees the object next.
+	if code, err := f.cmd.withdraw(t.Context(), 0, 0xc0); err != nil || code != sharedProductOK || f.record().pending == nil {
+		t.Fatalf("withdraw: %d %v pending %+v", code, err, f.record().pending)
+	}
 	if _, _, err := f.cmd.stage(t.Context(), compiled); !errors.Is(err, ErrSharedRetryableRefusal) {
-		t.Fatalf("stage while object %d is pending: %v, want retryable", pending, err)
+		t.Fatalf("stage while object %d is pending on a withdrawn slot: %v, want retryable", pending, err)
 	}
 }
 
@@ -617,5 +626,62 @@ func TestProductCommanderResolvedPendingDrains(t *testing.T) {
 	}
 	if !errors.Is(stageErr, ErrSharedRetryableRefusal) {
 		t.Fatalf("stage while object %d is released: %v, want retryable", pending, stageErr)
+	}
+}
+
+// TestProductCommanderPublishNotRun: a revision whose publish never
+// reached the kernel (ctx ended before the admin thread ran it) is not
+// committed, without a read-back: an unreadable route cannot make it
+// undecidable and latch the binding.
+func TestProductCommanderPublishNotRun(t *testing.T) {
+	policy, _ := sharedCompiledTestPolicy(t)
+	f := newSharedReadbackFixture(t)
+	first := f.record().object
+	ctx, cancel := context.WithCancel(t.Context())
+	// The commander reads its clock right before the publish loop.
+	f.cmd.now = func() time.Time {
+		cancel()
+		f.readErr = errors.New("route map unreadable")
+		return time.Now()
+	}
+	published := len(f.fakes["opaque_real_route_publish"].requests)
+	_, err := f.cmd.revise(ctx, 0, 0xc0, policy)
+	f.readErr = nil
+	if !errors.Is(err, ErrSharedRevisionNotCommitted) || !errors.Is(err, context.Canceled) || errors.Is(err, errSharedPublishUnknown) {
+		t.Fatalf("revision whose publish never ran: %v", err)
+	}
+	if n := len(f.fakes["opaque_real_route_publish"].requests); n != published {
+		t.Fatalf("%d publish requests reached the program", n-published)
+	}
+	if r := f.record(); r.pending != nil || r.object != first {
+		t.Fatalf("record %+v, want object %d and nothing pending", r, first)
+	}
+	if _, ok := f.cmd.revisionReport(0); ok {
+		t.Fatal("a revision that never ran is reported")
+	}
+}
+
+// TestProductCommanderUnconfirmedOutlivesOtherReports: a slot's
+// PublishUnconfirmed report is neither replaced nor cleared by its other
+// revision reports (starvation, drain timeout) and their clearing.
+func TestProductCommanderUnconfirmedOutlivesOtherReports(t *testing.T) {
+	policy, _ := sharedCompiledTestPolicy(t)
+	f := newSharedReadbackFixture(t)
+	f.commit = true
+	f.fakes["opaque_real_route_publish"].runErr = errors.New("reply lost")
+	f.afterCommit = func() { f.readErr = errors.New("route map unreadable") }
+	if _, err := f.cmd.revise(t.Context(), 0, 0xc0, policy); !errors.Is(err, errSharedPublishUnknown) {
+		t.Fatalf("undecidable revision: %v", err)
+	}
+	f.cmd.reportRevision(SharedRevisionStatus{Reason: RevisionObjectStarved, Slot: 0})
+	f.cmd.clearRevision(0, false)
+	f.cmd.reportRevision(SharedRevisionStatus{Reason: RevisionDrainTimeout, Slot: 0})
+	f.cmd.clearRevision(0, true)
+	if st, ok := f.cmd.revisionReport(0); !ok || st.Reason != PublishUnconfirmed {
+		t.Fatalf("revision report %+v %v, want %s", st, ok, PublishUnconfirmed)
+	}
+	reports := f.cmd.revisionReports()
+	if len(reports) != 1 || reports[0].Reason != PublishUnconfirmed {
+		t.Fatalf("revision reports %+v, want only %s", reports, PublishUnconfirmed)
 	}
 }

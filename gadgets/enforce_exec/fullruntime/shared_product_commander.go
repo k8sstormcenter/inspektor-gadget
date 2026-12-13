@@ -86,6 +86,10 @@ type productCommander struct {
 	bindings             sharedBytesMap
 	starvedSince         map[uint32]time.Time
 	revisionStatus       map[uint32]*SharedRevisionStatus
+	// unconfirmed: slots with an undecidable revision (PublishUnconfirmed),
+	// apart from revisionStatus so no other revision report replaces or
+	// clears it; ended only by the slot's withdraw or recycle.
+	unconfirmed map[uint32]bool
 
 	// classChange: the object carries the live class change (K1-K3, the
 	// census command; SharedClassChangeAnnotation). classRefusals keeps each
@@ -115,6 +119,8 @@ type productSlot struct {
 	// revision (a lost reply that committed), taken once by verifiedRoute
 	// so the publisher need not read the route again.
 	verified *SharedRouteState
+	// withdrawn: the slot's withdraw returned OK; its recycle is next.
+	withdrawn bool
 }
 
 // productPending is what a revision's read-back needs to decide it later.
@@ -180,7 +186,7 @@ func newProductCommander(control *sharedProductControl, routes, objects, adoptSt
 	return &productCommander{
 		control: control, routes: routes, objects: objects, adoptState: adoptState, profile: profile,
 		random: sharedRandomIdentity, slots: map[uint32]*productSlot{}, used: map[uint32]bool{},
-		staging: map[uint32]bool{}, starvedSince: map[uint32]time.Time{}, revisionStatus: map[uint32]*SharedRevisionStatus{},
+		staging: map[uint32]bool{}, starvedSince: map[uint32]time.Time{}, revisionStatus: map[uint32]*SharedRevisionStatus{}, unconfirmed: map[uint32]bool{},
 	}
 }
 
@@ -403,7 +409,8 @@ func (c *productCommander) settle(object uint32) {
 // progress or completed after the scan (releases moved past since), or a
 // held object that fits cells is stale (retired by a revision or recycle)
 // or orphaned (a failed publication's) and still awaiting release, i.e. it
-// is freed once its pins drain, or is an undecidable revision's (pending).
+// is freed once its pins drain, or is an undecidable revision's (pending)
+// on a withdrawn slot.
 func (c *productCommander) drainPending(cells uint32, since uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -425,9 +432,9 @@ func (c *productCommander) drainPending(cells uint32, since uint64) bool {
 				return true
 			}
 		}
-		// An undecidable revision's object: the slot's withdraw or
-		// recycle frees it.
-		if slot.pending != nil && fits(slot.pending.object) {
+		// An undecidable revision's object may be the live route's of a
+		// latched binding: only the recycle of a withdrawn slot frees it.
+		if slot.pending != nil && slot.withdrawn && fits(slot.pending.object) {
 			return true
 		}
 	}
@@ -586,6 +593,10 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 		// included (the set is RETIRING or was never referenced): free it.
 		c.discard(context.WithoutCancel(ctx), object)
 		return code, c.image.discard(context.WithoutCancel(ctx), slot)
+	case errors.Is(err, errSharedCommandNotRun):
+		// The kernel never saw the publish: nothing to read back.
+		c.discard(context.WithoutCancel(ctx), object)
+		return code, joinIfErr(err, c.image.discard(context.WithoutCancel(ctx), slot))
 	}
 	// Outcome unknown (lost reply, or an undo that failed): the route read
 	// back decides (review M2). Only this node's own scope and cgroup on a
@@ -822,6 +833,11 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 			c.discard(context.WithoutCancel(ctx), object)
 			return code, err
 		}
+		if errors.Is(err, errSharedCommandNotRun) {
+			// Not committed: the kernel never saw the command.
+			c.discard(context.WithoutCancel(ctx), object)
+			return code, fmt.Errorf("revise slot %d: %w: %w", slot, err, ErrSharedRevisionNotCommitted)
+		}
 		// Outcome unknown (lost reply, a command that did not run, failed
 		// undo): the route read back decides, as for a first publication.
 		// A reply the program returned stands even after ctx ended.
@@ -844,8 +860,8 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 			// revise, withdraw or recycle resolves it.
 			c.mu.Lock()
 			record.pending = pending
+			c.unconfirmed[slot] = true
 			c.mu.Unlock()
-			c.reportRevision(SharedRevisionStatus{Reason: PublishUnconfirmed, Slot: slot})
 			return code, &ErrSharedPublishUnknown{
 				Slot: slot, Cgroup: cgroup, Scope: record.scope, From: pending.from, To: pending.to,
 				Err: fmt.Errorf("revise slot %d: %w: %w", slot, errors.Join(cause, readErr), errSharedPublishUnknown),
@@ -997,13 +1013,11 @@ func (c *productCommander) resolvePending(ctx context.Context, slot uint32, cgro
 
 // clearUnconfirmedLocked ends the slot's PublishUnconfirmed revision report
 // (c.mu held). Resolving the pending object does not end it, nor does a
-// later committed revision (clearRevision keeps it): the caller latched the
-// binding on the route before the revision, so only a route that no longer
-// enforces (withdrawn, recycled) does.
+// later committed revision or any other revision report: the caller
+// latched the binding on the route before the revision, so only a route
+// that no longer enforces (withdrawn, recycled) does.
 func (c *productCommander) clearUnconfirmedLocked(slot uint32) {
-	if st := c.revisionStatus[slot]; st != nil && st.Reason == PublishUnconfirmed {
-		delete(c.revisionStatus, slot)
-	}
+	delete(c.unconfirmed, slot)
 }
 
 // releaseStale releases the objects of retired records that are no longer
@@ -1135,6 +1149,7 @@ func (c *productCommander) withdraw(ctx context.Context, slot uint32, cgroup uin
 		// The binding is withdrawn: no switch is pending on its route.
 		c.classRefusals.set(slot, record.scope, nil)
 		c.mu.Lock()
+		record.withdrawn = true
 		if record.pending == nil {
 			c.clearUnconfirmedLocked(slot)
 		}

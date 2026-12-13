@@ -1714,12 +1714,16 @@ scope the commander minted for the request. That scope is unconfirmed: a
 caller may use it only to tombstone the latched route's late events after
 unbinding, never to attribute an event. The binding still fails as before.
 
-A revision (an update of a published route) that ends in a lost reply, a
-command that never ran, or a failed undo (`-1`) is decided by reading the
-route back. The admin thread joins every accepted command, so nothing is
-still running at that point. A reply the program returned stands even when
-the caller's context ended while it ran: the code decides, as for a reply
-in time (this holds for a first publication too):
+A revision (an update of a published route) that ends in a lost reply or a
+failed undo (`-1`) is decided by reading the route back. The admin thread
+joins every accepted command, so nothing is still running at that point.
+Two cases need no read-back, for a first publication too. A reply the
+program returned stands even when the caller's context ended while it ran:
+the code decides, as for a reply in time. A publish that never reached the
+kernel (the admin thread did not accept it, or skipped it because the
+context had ended) is not committed: its staged object is released, and a
+revision's error wraps `ErrSharedRevisionNotCommitted`. Otherwise the
+read-back decides:
 
 - **Committed**: the route is ACTIVE with this node's scope and cgroup, at
   generation expected+1, and the ACTIVE record's ticket names the staged
@@ -1745,15 +1749,20 @@ in time (this holds for a first publication too):
   further `Publish`. The slot is reported Degraded through its revision
   report (`PublishUnconfirmed`) and counted in the `PublishUnconfirmed`
   counter, but unlike a first publication its route stays withdrawable and
-  recyclable. The report ends only when the route is withdrawn (the
-  withdraw command returned OK with nothing pending) or recycled: resolving
+  recyclable. The report is kept apart from the slot's other revision
+  reports (`RevisionObjectStarved`, `RevisionDrainTimeout`), so they never
+  replace or clear it. It ends only when the route is withdrawn (the
+  withdraw command returned OK with nothing pending) or recycled. Resolving
   the held object does not end it, because the binding still records the
   route before the revision. A read-back is retried up to three times
   before an outcome counts as undecidable, so one failed map read does not
-  latch the binding.
-  While it is held, another slot's stage that finds no free object is
-  refused retryably, because the slot's withdraw or recycle frees one. The route keeps whatever the kernel committed (the old
-  or the new policy, so either class) until it is withdrawn and recycled.
+  latch the binding. The held object may be the live route's, so until the
+  slot is withdrawn it does not count as freeable: another slot's stage
+  that finds no free object is refused terminally, as when every object is
+  held by a live route. Once the slot is withdrawn, its recycle frees the
+  object next, and such a stage is refused retryably. The route keeps
+  whatever the kernel committed (the old or the new policy, so either
+  class) until it is withdrawn and recycled.
   The held object is resolved by the slot's next withdraw (or revise),
   which reads the route back again and records or releases it. The slot's
   recycle releases it in every case: the kernel refuses to release an

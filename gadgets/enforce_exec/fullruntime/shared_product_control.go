@@ -6,6 +6,7 @@ package fullruntime
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 
@@ -412,46 +413,53 @@ func newSharedProductControl(ctx context.Context, p SharedProfile, manifest *ope
 // with the next sequence. An accepted call is always joined, even after ctx
 // is canceled.
 func (c *sharedProductControl) run(ctx context.Context, name string, body []byte) (uint32, error) {
-	code, _, err := c.runReplied(ctx, name, body)
+	code, _, _, err := c.runReplied(ctx, name, body)
 	return code, err
 }
+
+// errSharedCommandNotRun: the command never reached the kernel (not
+// accepted by the admin thread, skipped there because ctx had ended, or
+// refused before the program ran), so it cannot have committed anything.
+var errSharedCommandNotRun = errors.New("command not run")
 
 // runAnswered is run for a command whose reply decides its outcome (a
 // route publish): a reply the program returned stands even when ctx ended
-// while the joined call ran, so the error is only a call that did not run
-// or failed (a lost reply).
+// while the joined call ran; a command that never ran wraps
+// errSharedCommandNotRun; any other error is a lost reply.
 func (c *sharedProductControl) runAnswered(ctx context.Context, name string, body []byte) (uint32, error) {
-	code, replied, err := c.runReplied(ctx, name, body)
-	if replied {
+	code, ran, replied, err := c.runReplied(ctx, name, body)
+	switch {
+	case replied:
 		return code, nil
+	case !ran:
+		return code, fmt.Errorf("%w: %w", errSharedCommandNotRun, err)
 	}
 	return code, err
 }
 
-// runReplied is run that also says whether the program returned a reply;
-// then err holds at most ctx's cancellation.
-func (c *sharedProductControl) runReplied(ctx context.Context, name string, body []byte) (uint32, bool, error) {
+// runReplied is run that also says whether the program ran (was invoked)
+// and returned a reply; after a reply err holds at most ctx's cancellation.
+func (c *sharedProductControl) runReplied(ctx context.Context, name string, body []byte) (code uint32, ran, replied bool, err error) {
 	if c == nil || c.thread == nil {
-		return 0, false, ErrSharedNativeUnavailable
+		return 0, false, false, ErrSharedNativeUnavailable
 	}
 	program := c.programs[name]
 	if program == nil {
-		return 0, false, fmt.Errorf("shared product command %s unavailable", name)
+		return 0, false, false, fmt.Errorf("shared product command %s unavailable", name)
 	}
-	var code uint32
-	var replied bool
-	err := c.thread.do(ctx, func() error {
+	err = c.thread.do(ctx, func() error {
 		if c.sequence >= ^uint64(0)-1 {
 			return fmt.Errorf("shared product command sequence exhausted")
 		}
 		c.sequence++
 		request := sharedProductRequest(c.config, c.sequence, body)
+		ran = true
 		var err error
 		code, err = program.Run(&ebpf.RunOptions{Context: request})
 		replied = err == nil
 		return err
 	})
-	return code, replied, err
+	return code, ran, replied, err
 }
 
 // runOut is run for a command that writes its reply into its request
