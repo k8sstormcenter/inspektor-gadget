@@ -8,6 +8,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
@@ -505,5 +507,115 @@ func TestProductCommanderUnconfirmedReportOutlivesFailedWithdraw(t *testing.T) {
 	}
 	if st, ok := f.cmd.revisionReport(0); !ok || st.Reason != PublishUnconfirmed {
 		t.Fatalf("report %+v %v after a failed withdraw, want %s", st, ok, PublishUnconfirmed)
+	}
+}
+
+// sharedHookMap runs after (once) after each successful read.
+type sharedHookMap struct {
+	inner sharedBytesMap
+	after func()
+}
+
+func (m *sharedHookMap) LookupBytes(key interface{}) ([]byte, error) {
+	raw, err := m.inner.LookupBytes(key)
+	if err == nil && m.after != nil {
+		m.after()
+		m.after = nil
+	}
+	return raw, err
+}
+
+// TestProductPublisherVerifiedRevisionRoute: a lost reply the read-back
+// proves committed is a successful Publish with the verified route, even
+// when every later route read fails.
+func TestProductPublisherVerifiedRevisionRoute(t *testing.T) {
+	policy, _ := sharedCompiledTestPolicy(t)
+	f := newSharedReadbackFixture(t)
+	p := newProductRoutePublisher(f.cmd, func(uint32) ([]uint32, error) { return nil, nil })
+	t.Cleanup(func() { _ = p.Close() })
+	want := f.generation() + 1
+	f.commit = true
+	f.fakes["opaque_real_route_publish"].runErr = errors.New("reply lost")
+	f.afterCommit = func() {
+		// The read-back's last read (the ACTIVE ticket) succeeds; every
+		// route read after it fails.
+		f.cmd.bindings = &sharedHookMap{inner: f.bindings, after: func() { f.readErr = errors.New("route map unreadable") }}
+	}
+	route, err := p.Publish(t.Context(), 0, 0xc0, policy, false, SharedInitIdentity{})
+	if err != nil || route.Generation != want || route.Scope != f.scope || route.Cgroup != 0xc0 {
+		t.Fatalf("Publish of a verified revision: %+v %v, want generation %d", route, err, want)
+	}
+	if r := f.record(); r.object != f.committed[0] {
+		t.Fatalf("record %+v, committed %v", r, f.committed)
+	}
+}
+
+// sharedPausingMap blocks the first read of key until proceed is closed,
+// after closing entered.
+type sharedPausingMap struct {
+	inner   sharedBytesMap
+	key     uint32
+	entered chan struct{}
+	proceed chan struct{}
+	once    sync.Once
+	armed   atomic.Bool
+}
+
+func (m *sharedPausingMap) LookupBytes(key interface{}) ([]byte, error) {
+	if k, ok := key.(uint32); ok && k == m.key && m.armed.Load() {
+		m.once.Do(func() {
+			close(m.entered)
+			<-m.proceed
+		})
+	}
+	return m.inner.LookupBytes(key)
+}
+
+// TestProductCommanderResolvedPendingDrains: while a withdraw releases the
+// slot's pending (not committed) object, a concurrent stage that finds no
+// free object is refused retryably: the object goes from pending to
+// releasing in one step.
+func TestProductCommanderResolvedPendingDrains(t *testing.T) {
+	policy, compiled := sharedCompiledTestPolicy(t)
+	f := newSharedReadbackFixture(t)
+	start := f.generation()
+	f.commit = true
+	f.fakes["opaque_real_route_publish"].runErr = errors.New("reply lost")
+	f.afterCommit = func() { f.readErr = errors.New("route map unreadable") }
+	if _, err := f.cmd.revise(t.Context(), 0, 0xc0, policy); !errors.Is(err, errSharedPublishUnknown) {
+		t.Fatalf("undecidable revision: %v", err)
+	}
+	pending := f.committed[0]
+	f.readErr = nil
+	f.setRoute(start, f.record().object, 1) // not committed
+	pause := &sharedPausingMap{inner: f.cmd.objects, key: pending, entered: make(chan struct{}), proceed: make(chan struct{})}
+	f.cmd.objects = pause
+	admission, err := f.cmd.profile.Validate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cmd.mu.Lock()
+	for i := uint32(0); i < uint32(admission.PolicyObjects); i++ {
+		f.cmd.used[i] = true // every other object is held by a live route
+	}
+	f.cmd.mu.Unlock()
+	pause.armed.Store(true)
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.cmd.withdraw(context.Background(), 0, 0xc0)
+		done <- err
+	}()
+	select {
+	case <-pause.entered:
+	case err := <-done:
+		t.Fatalf("withdraw did not release the pending object: %v", err)
+	}
+	_, _, stageErr := f.cmd.stage(t.Context(), compiled)
+	close(pause.proceed)
+	if err := <-done; err != nil {
+		t.Fatalf("withdraw: %v", err)
+	}
+	if !errors.Is(stageErr, ErrSharedRetryableRefusal) {
+		t.Fatalf("stage while object %d is released: %v, want retryable", pending, stageErr)
 	}
 }

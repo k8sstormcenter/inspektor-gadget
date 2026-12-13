@@ -111,6 +111,10 @@ type productSlot struct {
 	// decide (ErrSharedPublishUnknown): still held (c.used), resolved by the
 	// slot's next revise or withdraw, released by its recycle.
 	pending *productPending
+	// verified is the route a read-back verified for the slot's last
+	// revision (a lost reply that committed), taken once by verifiedRoute
+	// so the publisher need not read the route again.
+	verified *SharedRouteState
 }
 
 // productPending is what a revision's read-back needs to decide it later.
@@ -628,6 +632,9 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 	if compiled.UID != record.uid || compiled.RootRole != record.rootRole {
 		return 0, fmt.Errorf("revision changes the policy UID or root role: %w", ErrSharedNativeUnavailable)
 	}
+	c.mu.Lock()
+	record.verified = nil
+	c.mu.Unlock()
 	if err := c.resolvePending(ctx, slot, cgroup, record); err != nil {
 		return 0, err
 	}
@@ -819,13 +826,16 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 		// undo): the route read back decides, as for a first publication.
 		// A reply the program returned stands even after ctx ended.
 		pending := &productPending{object: object, generation: generation, expected: fields.generationExpected, from: route.State.Class, to: compiled.Class}
-		outcome, readErr := c.revisionOutcome(slot, cgroup, record.scope, pending)
+		outcome, verified, readErr := c.revisionOutcome(slot, cgroup, record.scope, pending)
 		cause := err
 		if cause == nil {
 			cause = fmt.Errorf("invariant code %d", int32(code))
 		}
 		switch outcome {
 		case revisionCommitted:
+			c.mu.Lock()
+			record.verified = &verified
+			c.mu.Unlock()
 		case revisionNotCommitted:
 			c.discard(context.WithoutCancel(ctx), object)
 			return code, fmt.Errorf("revise slot %d: %w: %w", slot, cause, ErrSharedRevisionNotCommitted)
@@ -860,6 +870,7 @@ func (c *productCommander) commitRevision(ctx context.Context, slot uint32, reco
 	previous := record.object
 	record.object = object
 	record.stale = append(record.stale, previous)
+	record.pending = nil // a resolved pending revision is this one
 	c.mu.Unlock()
 	c.releaseStale(ctx, slot, record)
 }
@@ -885,51 +896,66 @@ const sharedSnapshotTicketsOffset = 56
 // bindings map (unit fixtures; live wiring always sets it), the generation
 // alone decides. With it, the ACTIVE record's ticket must also name the
 // staged object (object and generation), else the outcome is unknown.
-func (c *productCommander) revisionOutcome(slot uint32, cgroup, scope uint64, p *productPending) (int, error) {
+func (c *productCommander) revisionOutcome(slot uint32, cgroup, scope uint64, p *productPending) (int, SharedRouteState, error) {
 	// A map read can fail once; a route that matches neither case reads
 	// the same again. Bounded, no wait: the caller may hold the account lock.
 	var outcome int
+	var route SharedRouteState
 	var err error
 	for range sharedReadBackAttempts {
-		if outcome, err = c.readOutcome(slot, cgroup, scope, p); outcome != revisionUnknown {
+		if outcome, route, err = c.readOutcome(slot, cgroup, scope, p); outcome != revisionUnknown {
 			break
 		}
 	}
-	return outcome, err
+	return outcome, route, err
 }
 
 // sharedReadBackAttempts bounds a revision's route read-back.
 const sharedReadBackAttempts = 3
 
-func (c *productCommander) readOutcome(slot uint32, cgroup, scope uint64, p *productPending) (int, error) {
+func (c *productCommander) readOutcome(slot uint32, cgroup, scope uint64, p *productPending) (int, SharedRouteState, error) {
 	route, err := c.productRoute(slot)
 	if err != nil {
-		return revisionUnknown, err
+		return revisionUnknown, SharedRouteState{}, err
 	}
 	s := route.State
 	if s.Phase != sharedRouteActive || s.Scope != scope || s.Cgroup != cgroup {
-		return revisionUnknown, fmt.Errorf("route read back %+v", s)
+		return revisionUnknown, s, fmt.Errorf("route read back %+v", s)
 	}
 	switch s.Generation {
 	case p.expected:
-		return revisionNotCommitted, nil
+		return revisionNotCommitted, s, nil
 	case p.expected + 1:
 		if c.bindings == nil {
-			return revisionCommitted, nil
+			return revisionCommitted, s, nil
 		}
 		raw, err := c.bindings.LookupBytes(slot)
 		if err != nil {
-			return revisionUnknown, err
+			return revisionUnknown, s, err
 		}
 		o := sharedBindingRecordsOffset + int(s.Record&1)*sharedSnapshotBytes + sharedSnapshotTicketsOffset
 		if len(raw) < o+32 {
-			return revisionUnknown, fmt.Errorf("binding record is %d bytes", len(raw))
+			return revisionUnknown, s, fmt.Errorf("binding record is %d bytes", len(raw))
 		}
 		if binary.LittleEndian.Uint64(raw[o+16:]) == p.generation && binary.LittleEndian.Uint32(raw[o+28:]) == p.object {
-			return revisionCommitted, nil
+			return revisionCommitted, s, nil
 		}
 	}
-	return revisionUnknown, fmt.Errorf("route read back %+v", s)
+	return revisionUnknown, s, fmt.Errorf("route read back %+v", s)
+}
+
+// verifiedRoute takes the route a read-back verified for the slot's last
+// revision, if any.
+func (c *productCommander) verifiedRoute(slot uint32) (SharedRouteState, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	record := c.slots[slot]
+	if record == nil || record.verified == nil {
+		return SharedRouteState{}, false
+	}
+	route := *record.verified
+	record.verified = nil
+	return route, true
 }
 
 // resolvePending decides a revision left unknown: committed records it,
@@ -942,7 +968,7 @@ func (c *productCommander) resolvePending(ctx context.Context, slot uint32, cgro
 	if p == nil {
 		return nil
 	}
-	outcome, err := c.revisionOutcome(slot, cgroup, record.scope, p)
+	outcome, _, err := c.revisionOutcome(slot, cgroup, record.scope, p)
 	switch outcome {
 	case revisionUnknown:
 		return &ErrSharedPublishUnknown{
@@ -950,15 +976,21 @@ func (c *productCommander) resolvePending(ctx context.Context, slot uint32, cgro
 			Err: fmt.Errorf("slot %d: earlier revision: %w: %w", slot, err, errSharedPublishUnknown),
 		}
 	case revisionCommitted:
-		c.mu.Lock()
-		record.pending = nil
-		c.mu.Unlock()
+		// commitRevision clears pending as it makes the object the
+		// record's, so a concurrent stage always sees the slot's
+		// objects (drainPending).
 		c.commitRevision(ctx, slot, record, p.object)
 	default:
+		// From pending to releasing in one step, so a concurrent stage
+		// always sees the object as freeable (drainPending).
 		c.mu.Lock()
 		record.pending = nil
+		c.releasing++
 		c.mu.Unlock()
 		c.discard(context.WithoutCancel(ctx), p.object)
+		c.mu.Lock()
+		c.releasing--
+		c.mu.Unlock()
 	}
 	return nil
 }

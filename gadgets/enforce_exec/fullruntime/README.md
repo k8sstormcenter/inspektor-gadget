@@ -1724,7 +1724,9 @@ in time (this holds for a first publication too):
 - **Committed**: the route is ACTIVE with this node's scope and cgroup, at
   generation expected+1, and the ACTIVE record's ticket names the staged
   object and its generation. The commander records it exactly as a
-  confirmed revision and returns OK. Without the binding map (only unit
+  confirmed revision and returns OK, and `Publish` returns the route the
+  read-back verified (no second read that could fail after the commit was
+  recorded). Without the binding map (only unit
   fixtures; the live product always wires it), the generation alone
   decides. That is enough because the kernel commits a revision only while
   the binding's generation equals the request's `generation_expected`, the

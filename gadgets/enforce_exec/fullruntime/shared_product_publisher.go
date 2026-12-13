@@ -226,6 +226,12 @@ type productRoutePublisher struct {
 // errCgroupGone: the slot's cgroup no longer exists (it is therefore empty).
 var errCgroupGone = errors.New("cgroup gone")
 
+// sharedVerifiedRouter is implemented by a commander that keeps the route
+// a revision's read-back verified (productCommander).
+type sharedVerifiedRouter interface {
+	verifiedRoute(slot uint32) (SharedRouteState, bool)
+}
+
 func newProductRoutePublisher(cmd sharedProductCommander, threads func(uint32) ([]uint32, error)) *productRoutePublisher {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &productRoutePublisher{
@@ -269,6 +275,13 @@ func (p *productRoutePublisher) Publish(ctx context.Context, slot uint32, cgroup
 		}
 		if err := sharedProductCodeError("revise", code, err); err != nil {
 			return SharedRouteState{}, err
+		}
+		// A lost reply the read-back proved committed: the verified route,
+		// not a second read that could fail after the commit was recorded.
+		if v, ok := p.cmd.(sharedVerifiedRouter); ok {
+			if route, ok := v.verifiedRoute(slot); ok {
+				return route, nil
+			}
 		}
 		return p.cmd.route(slot)
 	}
