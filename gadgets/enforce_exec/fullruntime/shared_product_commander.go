@@ -399,7 +399,7 @@ func (c *productCommander) settle(object uint32) {
 // progress or completed after the scan (releases moved past since), or a
 // held object that fits cells is stale (retired by a revision or recycle)
 // or orphaned (a failed publication's) and still awaiting release, i.e. it
-// is freed once its pins drain.
+// is freed once its pins drain, or is an undecidable revision's (pending).
 func (c *productCommander) drainPending(cells uint32, since uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -420,6 +420,11 @@ func (c *productCommander) drainPending(cells uint32, since uint64) bool {
 			if fits(object) {
 				return true
 			}
+		}
+		// An undecidable revision's object: the slot's withdraw or
+		// recycle frees it.
+		if slot.pending != nil && fits(slot.pending.object) {
+			return true
 		}
 	}
 	return false
@@ -560,7 +565,7 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 		c.discard(context.WithoutCancel(ctx), object)
 		return 0, joinIfErr(err, c.image.discard(context.WithoutCancel(ctx), slot))
 	}
-	code, err := c.control.run(ctx, "opaque_real_route_publish", body)
+	code, err := c.control.runAnswered(ctx, "opaque_real_route_publish", body)
 	record := func() {
 		c.mu.Lock()
 		c.slots[slot] = &productSlot{scope: scope, uid: compiled.UID, rootRole: compiled.RootRole, object: object}
@@ -738,7 +743,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 	deadline := c.clock().Add(c.drainTimeout())
 	backoff := sharedDrainBackoffMin
 	for {
-		code, err := c.control.run(ctx, "opaque_real_route_publish", body)
+		code, err := c.control.runAnswered(ctx, "opaque_real_route_publish", body)
 		if err == nil && code == sharedProductOK {
 			break
 		}
@@ -810,8 +815,9 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 			c.discard(context.WithoutCancel(ctx), object)
 			return code, err
 		}
-		// Outcome unknown (lost reply, cancelled context, failed undo):
-		// the route read back decides, as for a first publication.
+		// Outcome unknown (lost reply, a command that did not run, failed
+		// undo): the route read back decides, as for a first publication.
+		// A reply the program returned stands even after ctx ended.
 		pending := &productPending{object: object, generation: generation, expected: fields.generationExpected, from: route.State.Class, to: compiled.Class}
 		outcome, readErr := c.revisionOutcome(slot, cgroup, record.scope, pending)
 		cause := err
@@ -829,6 +835,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 			c.mu.Lock()
 			record.pending = pending
 			c.mu.Unlock()
+			c.reportRevision(SharedRevisionStatus{Reason: PublishUnconfirmed, Slot: slot})
 			return code, &ErrSharedPublishUnknown{
 				Slot: slot, Cgroup: cgroup, Scope: record.scope, From: pending.from, To: pending.to,
 				Err: fmt.Errorf("revise slot %d: %w: %w", slot, errors.Join(cause, readErr), errSharedPublishUnknown),
@@ -929,15 +936,25 @@ func (c *productCommander) resolvePending(ctx context.Context, slot uint32, cgro
 	case revisionCommitted:
 		c.mu.Lock()
 		record.pending = nil
+		c.clearUnconfirmedLocked(slot)
 		c.mu.Unlock()
 		c.commitRevision(ctx, slot, record, p.object)
 	default:
 		c.mu.Lock()
 		record.pending = nil
+		c.clearUnconfirmedLocked(slot)
 		c.mu.Unlock()
 		c.discard(context.WithoutCancel(ctx), p.object)
 	}
 	return nil
+}
+
+// clearUnconfirmedLocked ends the slot's PublishUnconfirmed revision report
+// once its pending object is resolved or released (c.mu held).
+func (c *productCommander) clearUnconfirmedLocked(slot uint32) {
+	if st := c.revisionStatus[slot]; st != nil && st.Reason == PublishUnconfirmed {
+		delete(c.revisionStatus, slot)
+	}
 }
 
 // releaseStale releases the objects of retired records that are no longer
@@ -1092,6 +1109,7 @@ func (c *productCommander) recycle(ctx context.Context, slot uint32) (uint32, er
 			// none (release refuses one that still is).
 			record.stale = append(record.stale, record.pending.object)
 			record.pending = nil
+			c.clearUnconfirmedLocked(slot)
 		}
 		stale = c.takeStaleLocked(record)
 	}

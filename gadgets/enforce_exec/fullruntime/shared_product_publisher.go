@@ -73,7 +73,11 @@ const AdoptionStuck = "AdoptionStuck"
 
 // PublishUnconfirmed is the Degraded report of a first publication whose
 // outcome could not be confirmed (review M2): the slot is latched, its route
-// never withdrawn or reused before node teardown.
+// never withdrawn or reused before node teardown. A revision whose outcome
+// stays undecidable is reported under the same reason as the slot's
+// revision report (SharedRevisionStatus) and counted in the same counter;
+// its route stays withdrawable, and the report ends once the pending object
+// is resolved or the slot recycled.
 const PublishUnconfirmed = "PublishUnconfirmed"
 
 // MigratedAfterRelease is the Degraded report of a refused Strict adoption
@@ -243,6 +247,15 @@ func newProductRoutePublisher(cmd sharedProductCommander, threads func(uint32) (
 func (p *productRoutePublisher) Publish(ctx context.Context, slot uint32, cgroup uint64, policy SharedBindingPolicy, first bool, init SharedInitIdentity) (SharedRouteState, error) {
 	if !first {
 		code, err := p.cmd.revise(ctx, slot, cgroup, policy)
+		if errors.Is(err, errSharedPublishUnknown) {
+			// Counted as for a first publication; the slot's Degraded
+			// report is the commander's revision report (PublishUnconfirmed),
+			// which leaves the route withdrawable and recyclable.
+			p.mu.Lock()
+			p.counts[PublishUnconfirmed]++
+			p.mu.Unlock()
+			return SharedRouteState{}, fmt.Errorf("revise: slot %d: %w", slot, err)
+		}
 		if err == nil && code == sharedProductRefused {
 			// G019 limit (review L-6, pkgB m1fix): a revision keeps the
 			// binding's policy UID, execution class and root role, and its

@@ -1715,9 +1715,11 @@ caller may use it only to tombstone the latched route's late events after
 unbinding, never to attribute an event. The binding still fails as before.
 
 A revision (an update of a published route) that ends in a lost reply, a
-cancelled context or a failed undo (`-1`) is decided by reading the route
-back. The admin thread joins every accepted command, so nothing is still
-running at that point:
+command that never ran, or a failed undo (`-1`) is decided by reading the
+route back. The admin thread joins every accepted command, so nothing is
+still running at that point. A reply the program returned stands even when
+the caller's context ended while it ran: the code decides, as for a reply
+in time (this holds for a first publication too):
 
 - **Committed**: the route is ACTIVE with this node's scope and cgroup, at
   generation expected+1, and the ACTIVE record's ticket names the staged
@@ -1738,7 +1740,12 @@ running at that point:
   route's class before the request and the requested class (`From`, `To`).
   An update's unknown outcome comes only from this case. The caller latches
   the binding terminally withdrawn, as for an unknown first publication: no
-  further `Publish`. The route keeps whatever the kernel committed (the old
+  further `Publish`. The slot is reported Degraded through its revision
+  report (`PublishUnconfirmed`) and counted in the `PublishUnconfirmed`
+  counter, but unlike a first publication its route stays withdrawable and
+  recyclable. The report ends when the held object is resolved or released.
+  While it is held, another slot's stage that finds no free object is
+  refused retryably, because the slot's withdraw or recycle frees one. The route keeps whatever the kernel committed (the old
   or the new policy, so either class) until it is withdrawn and recycled.
   The held object is resolved by the slot's next withdraw (or revise),
   which reads the route back again and records or releases it. The slot's

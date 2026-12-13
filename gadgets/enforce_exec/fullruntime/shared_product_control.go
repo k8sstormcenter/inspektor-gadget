@@ -412,14 +412,34 @@ func newSharedProductControl(ctx context.Context, p SharedProfile, manifest *ope
 // with the next sequence. An accepted call is always joined, even after ctx
 // is canceled.
 func (c *sharedProductControl) run(ctx context.Context, name string, body []byte) (uint32, error) {
+	code, _, err := c.runReplied(ctx, name, body)
+	return code, err
+}
+
+// runAnswered is run for a command whose reply decides its outcome (a
+// route publish): a reply the program returned stands even when ctx ended
+// while the joined call ran, so the error is only a call that did not run
+// or failed (a lost reply).
+func (c *sharedProductControl) runAnswered(ctx context.Context, name string, body []byte) (uint32, error) {
+	code, replied, err := c.runReplied(ctx, name, body)
+	if replied {
+		return code, nil
+	}
+	return code, err
+}
+
+// runReplied is run that also says whether the program returned a reply;
+// then err holds at most ctx's cancellation.
+func (c *sharedProductControl) runReplied(ctx context.Context, name string, body []byte) (uint32, bool, error) {
 	if c == nil || c.thread == nil {
-		return 0, ErrSharedNativeUnavailable
+		return 0, false, ErrSharedNativeUnavailable
 	}
 	program := c.programs[name]
 	if program == nil {
-		return 0, fmt.Errorf("shared product command %s unavailable", name)
+		return 0, false, fmt.Errorf("shared product command %s unavailable", name)
 	}
 	var code uint32
+	var replied bool
 	err := c.thread.do(ctx, func() error {
 		if c.sequence >= ^uint64(0)-1 {
 			return fmt.Errorf("shared product command sequence exhausted")
@@ -428,9 +448,10 @@ func (c *sharedProductControl) run(ctx context.Context, name string, body []byte
 		request := sharedProductRequest(c.config, c.sequence, body)
 		var err error
 		code, err = program.Run(&ebpf.RunOptions{Context: request})
+		replied = err == nil
 		return err
 	})
-	return code, err
+	return code, replied, err
 }
 
 // runOut is run for a command that writes its reply into its request

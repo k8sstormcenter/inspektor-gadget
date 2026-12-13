@@ -267,6 +267,10 @@ func (n *NodeEnforcer) revisionDegraded() error {
 	}
 	var result error
 	for _, st := range r.revisionReports() {
+		if st.Reason == PublishUnconfirmed {
+			result = errors.Join(result, fmt.Errorf("degraded: slot %d revision %s (outcome unknown: the route holds the old or the new policy)", st.Slot, st.Reason))
+			continue
+		}
 		result = errors.Join(result, fmt.Errorf("degraded: slot %d revision %s (retiring generation %d: early claims %d, source pins %d, readers %d)",
 			st.Slot, st.Reason, st.Generation, st.EarlyClaims, st.SourcePins, st.Readers))
 	}
