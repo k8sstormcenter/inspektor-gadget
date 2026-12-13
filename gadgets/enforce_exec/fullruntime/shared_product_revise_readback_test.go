@@ -442,3 +442,68 @@ func TestProductCommanderUnconfirmedRevisionReported(t *testing.T) {
 		t.Fatalf("counts %v, want %s 1", counts, PublishUnconfirmed)
 	}
 }
+
+// sharedFlakyMap fails its next fails reads, then reads through.
+type sharedFlakyMap struct {
+	inner sharedBytesMap
+	fails int
+}
+
+func (m *sharedFlakyMap) LookupBytes(key interface{}) ([]byte, error) {
+	if m.fails > 0 {
+		m.fails--
+		return nil, errors.New("transient map read error")
+	}
+	return m.inner.LookupBytes(key)
+}
+
+// TestProductCommanderReadBackRetried: one failed map read during a lost
+// reply's read-back does not make the revision undecidable.
+func TestProductCommanderReadBackRetried(t *testing.T) {
+	policy, _ := sharedCompiledTestPolicy(t)
+	for _, name := range []string{"routes", "bindings"} {
+		t.Run(name, func(t *testing.T) {
+			f := newSharedReadbackFixture(t)
+			f.commit = true
+			f.fakes["opaque_real_route_publish"].runErr = errors.New("reply lost")
+			f.afterCommit = func() {
+				// The admin thread runs this while revise waits on it.
+				if name == "routes" {
+					f.cmd.routes = &sharedFlakyMap{inner: f.routes, fails: 1}
+				} else {
+					f.cmd.bindings = &sharedFlakyMap{inner: f.bindings, fails: 1}
+				}
+			}
+			code, err := f.cmd.revise(t.Context(), 0, 0xc0, policy)
+			if err != nil || code != sharedProductOK || f.record().object != f.committed[0] || f.record().pending != nil {
+				t.Fatalf("revision with one failed read-back: %d %v; record %+v committed %v", code, err, f.record(), f.committed)
+			}
+		})
+	}
+}
+
+// TestProductCommanderUnconfirmedReportOutlivesFailedWithdraw: a withdraw
+// that resolves the pending revision but whose own command fails keeps the
+// slot's PublishUnconfirmed report: the binding still records the route
+// before the revision while the kernel may run the new one.
+func TestProductCommanderUnconfirmedReportOutlivesFailedWithdraw(t *testing.T) {
+	policy, _ := sharedCompiledTestPolicy(t)
+	f := newSharedReadbackFixture(t)
+	f.commit = true
+	f.fakes["opaque_real_route_publish"].runErr = errors.New("reply lost")
+	f.afterCommit = func() { f.readErr = errors.New("route map unreadable") }
+	if _, err := f.cmd.revise(t.Context(), 0, 0xc0, policy); !errors.Is(err, errSharedPublishUnknown) {
+		t.Fatalf("undecidable revision: %v", err)
+	}
+	f.readErr = nil
+	f.fakes["opaque_real_route_withdraw"].runErr = errors.New("withdraw reply lost")
+	if _, err := f.cmd.withdraw(t.Context(), 0, 0xc0); err == nil {
+		t.Fatal("withdraw: want its error")
+	}
+	if r := f.record(); r.pending != nil {
+		t.Fatalf("pending %+v not resolved by the withdraw", r.pending)
+	}
+	if st, ok := f.cmd.revisionReport(0); !ok || st.Reason != PublishUnconfirmed {
+		t.Fatalf("report %+v %v after a failed withdraw, want %s", st, ok, PublishUnconfirmed)
+	}
+}

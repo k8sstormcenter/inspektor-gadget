@@ -201,12 +201,13 @@ func (c *productCommander) reportRevision(st SharedRevisionStatus) {
 }
 
 // clearRevision ends a slot's starvation window and, when the slot's
-// revision committed (committed), its Degraded report.
+// revision committed (committed), its Degraded report; never a
+// PublishUnconfirmed one (clearUnconfirmedLocked).
 func (c *productCommander) clearRevision(slot uint32, committed bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.starvedSince, slot)
-	if st := c.revisionStatus[slot]; st != nil && (committed || st.Reason == RevisionObjectStarved) {
+	if st := c.revisionStatus[slot]; st != nil && st.Reason != PublishUnconfirmed && (committed || st.Reason == RevisionObjectStarved) {
 		delete(c.revisionStatus, slot)
 	}
 }

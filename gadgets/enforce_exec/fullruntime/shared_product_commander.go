@@ -886,6 +886,22 @@ const sharedSnapshotTicketsOffset = 56
 // alone decides. With it, the ACTIVE record's ticket must also name the
 // staged object (object and generation), else the outcome is unknown.
 func (c *productCommander) revisionOutcome(slot uint32, cgroup, scope uint64, p *productPending) (int, error) {
+	// A map read can fail once; a route that matches neither case reads
+	// the same again. Bounded, no wait: the caller may hold the account lock.
+	var outcome int
+	var err error
+	for range sharedReadBackAttempts {
+		if outcome, err = c.readOutcome(slot, cgroup, scope, p); outcome != revisionUnknown {
+			break
+		}
+	}
+	return outcome, err
+}
+
+// sharedReadBackAttempts bounds a revision's route read-back.
+const sharedReadBackAttempts = 3
+
+func (c *productCommander) readOutcome(slot uint32, cgroup, scope uint64, p *productPending) (int, error) {
 	route, err := c.productRoute(slot)
 	if err != nil {
 		return revisionUnknown, err
@@ -936,13 +952,11 @@ func (c *productCommander) resolvePending(ctx context.Context, slot uint32, cgro
 	case revisionCommitted:
 		c.mu.Lock()
 		record.pending = nil
-		c.clearUnconfirmedLocked(slot)
 		c.mu.Unlock()
 		c.commitRevision(ctx, slot, record, p.object)
 	default:
 		c.mu.Lock()
 		record.pending = nil
-		c.clearUnconfirmedLocked(slot)
 		c.mu.Unlock()
 		c.discard(context.WithoutCancel(ctx), p.object)
 	}
@@ -950,7 +964,10 @@ func (c *productCommander) resolvePending(ctx context.Context, slot uint32, cgro
 }
 
 // clearUnconfirmedLocked ends the slot's PublishUnconfirmed revision report
-// once its pending object is resolved or released (c.mu held).
+// (c.mu held). Resolving the pending object does not end it, nor does a
+// later committed revision (clearRevision keeps it): the caller latched the
+// binding on the route before the revision, so only a route that no longer
+// enforces (withdrawn, recycled) does.
 func (c *productCommander) clearUnconfirmedLocked(slot uint32) {
 	if st := c.revisionStatus[slot]; st != nil && st.Reason == PublishUnconfirmed {
 		delete(c.revisionStatus, slot)
@@ -1085,6 +1102,11 @@ func (c *productCommander) withdraw(ctx context.Context, slot uint32, cgroup uin
 	if err == nil && code == sharedProductOK {
 		// The binding is withdrawn: no switch is pending on its route.
 		c.classRefusals.set(slot, record.scope, nil)
+		c.mu.Lock()
+		if record.pending == nil {
+			c.clearUnconfirmedLocked(slot)
+		}
+		c.mu.Unlock()
 	}
 	return code, err
 }

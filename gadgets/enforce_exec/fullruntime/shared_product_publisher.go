@@ -76,8 +76,8 @@ const AdoptionStuck = "AdoptionStuck"
 // never withdrawn or reused before node teardown. A revision whose outcome
 // stays undecidable is reported under the same reason as the slot's
 // revision report (SharedRevisionStatus) and counted in the same counter;
-// its route stays withdrawable, and the report ends once the pending object
-// is resolved or the slot recycled.
+// its route stays withdrawable, and the report ends once the route is
+// withdrawn or the slot recycled.
 const PublishUnconfirmed = "PublishUnconfirmed"
 
 // MigratedAfterRelease is the Degraded report of a refused Strict adoption

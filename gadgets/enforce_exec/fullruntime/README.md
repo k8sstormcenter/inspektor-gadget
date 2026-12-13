@@ -1743,7 +1743,12 @@ in time (this holds for a first publication too):
   further `Publish`. The slot is reported Degraded through its revision
   report (`PublishUnconfirmed`) and counted in the `PublishUnconfirmed`
   counter, but unlike a first publication its route stays withdrawable and
-  recyclable. The report ends when the held object is resolved or released.
+  recyclable. The report ends only when the route is withdrawn (the
+  withdraw command returned OK with nothing pending) or recycled: resolving
+  the held object does not end it, because the binding still records the
+  route before the revision. A read-back is retried up to three times
+  before an outcome counts as undecidable, so one failed map read does not
+  latch the binding.
   While it is held, another slot's stage that finds no free object is
   refused retryably, because the slot's withdraw or recycle frees one. The route keeps whatever the kernel committed (the old
   or the new policy, so either class) until it is withdrawn and recycled.
