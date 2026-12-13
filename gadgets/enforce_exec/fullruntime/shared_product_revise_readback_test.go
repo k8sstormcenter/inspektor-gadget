@@ -685,3 +685,38 @@ func TestProductCommanderUnconfirmedOutlivesOtherReports(t *testing.T) {
 		t.Fatalf("revision reports %+v, want only %s", reports, PublishUnconfirmed)
 	}
 }
+
+// TestProductCommanderUnconfirmedEndsWithRecycle: a slot whose withdraw
+// resolved the pending revision and then lost its reply keeps its
+// PublishUnconfirmed report until its recycle, and the slot's next binding
+// never inherits it.
+func TestProductCommanderUnconfirmedEndsWithRecycle(t *testing.T) {
+	policy, _ := sharedCompiledTestPolicy(t)
+	f := newSharedReadbackFixture(t)
+	f.commit = true
+	f.fakes["opaque_real_route_publish"].runErr = errors.New("reply lost")
+	f.afterCommit = func() { f.readErr = errors.New("route map unreadable") }
+	if _, err := f.cmd.revise(t.Context(), 0, 0xc0, policy); !errors.Is(err, errSharedPublishUnknown) {
+		t.Fatalf("undecidable revision: %v", err)
+	}
+	f.readErr, f.commit, f.afterCommit = nil, false, nil
+	f.fakes["opaque_real_route_publish"].runErr = nil
+	f.fakes["opaque_real_route_withdraw"].runErr = errors.New("withdraw reply lost")
+	if _, err := f.cmd.withdraw(t.Context(), 0, 0xc0); err == nil || f.record().pending != nil {
+		t.Fatalf("withdraw: %v, pending %+v", err, f.record().pending)
+	}
+	f.routes.set(0, make([]byte, sharedProductRouteAnchorBytes)) // FREE
+	if code, err := f.cmd.recycle(t.Context(), 0); err != nil || code != sharedProductOK {
+		t.Fatalf("recycle: %d %v", code, err)
+	}
+	if st, ok := f.cmd.revisionReport(0); ok {
+		t.Fatalf("report %+v after the recycle", st)
+	}
+	// The slot's next binding (a new cgroup) has a clean report.
+	if code, err := f.cmd.publishFirst(t.Context(), 0, 0xc1, policy, SharedInitIdentity{TGID: 2, StartTicks: 2, MountNS: 2}); err != nil || code != sharedProductOK {
+		t.Fatalf("next binding's publish: %d %v", code, err)
+	}
+	if st, ok := f.cmd.revisionReport(0); ok {
+		t.Fatalf("next binding inherited report %+v", st)
+	}
+}

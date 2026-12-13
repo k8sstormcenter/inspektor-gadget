@@ -580,6 +580,7 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 	record := func() {
 		c.mu.Lock()
 		c.slots[slot] = &productSlot{scope: scope, uid: compiled.UID, rootRole: compiled.RootRole, object: object}
+		c.clearUnconfirmedLocked(slot) // a new route on the slot: no earlier report is its
 		c.mu.Unlock()
 	}
 	switch {
@@ -1170,6 +1171,9 @@ func (c *productCommander) recycle(ctx context.Context, slot uint32) (uint32, er
 	c.mu.Lock()
 	record := c.slots[slot]
 	delete(c.slots, slot)
+	// The route is gone: its unconfirmed revision, if any, enforces nothing
+	// (also when an earlier withdraw resolved it and lost its reply).
+	c.clearUnconfirmedLocked(slot)
 	var stale []uint32
 	if record != nil {
 		record.stale = append(record.stale, record.object)
@@ -1178,7 +1182,6 @@ func (c *productCommander) recycle(ctx context.Context, slot uint32) (uint32, er
 			// none (release refuses one that still is).
 			record.stale = append(record.stale, record.pending.object)
 			record.pending = nil
-			c.clearUnconfirmedLocked(slot)
 		}
 		stale = c.takeStaleLocked(record)
 	}
