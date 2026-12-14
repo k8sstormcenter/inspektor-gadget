@@ -12,7 +12,9 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
 )
@@ -872,5 +874,65 @@ func TestSharedProductImageDiscardDuringBegin(t *testing.T) {
 	f.fakes[sharedImageCommand].respond = f.kernel.command
 	if handle, _, err := f.cmd.image.build(t.Context(), 0, 20, sharedImageTestInit); err != nil || handle == 0 {
 		t.Fatalf("next build: handle %d %v", handle, err)
+	}
+}
+
+// overlapBindings holds the builder's BEGIN read-back (the second lookup)
+// until a concurrent discard has read the same BUILDING descriptor (the
+// third), so both run over it at once.
+type overlapBindings struct {
+	sharedBytesMap
+	n              atomic.Int32
+	ready, release chan struct{}
+}
+
+func (m *overlapBindings) LookupBytes(k interface{}) ([]byte, error) {
+	b, err := m.sharedBytesMap.LookupBytes(k)
+	switch m.n.Add(1) {
+	case 2:
+		close(m.ready)
+		<-m.release
+	case 3:
+		close(m.release)
+	}
+	return b, err
+}
+
+// TestSharedProductImageDiscardOverlapsBeginReadBack: a recycle discard
+// that reads the BUILDING descriptor while begin reads it back. Both take
+// the handle; run with -race, an unsynchronized handle read is reported.
+// The set ends discarded, untracked and not faulted.
+func TestSharedProductImageDiscardOverlapsBeginReadBack(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 3)
+	x := f.cmd.image
+	m := &overlapBindings{sharedBytesMap: x.bindings, ready: make(chan struct{}), release: make(chan struct{})}
+	x.bindings = m
+	built := make(chan error, 1)
+	go func() {
+		_, _, err := x.build(t.Context(), 0, 10, sharedImageTestInit)
+		built <- err
+	}()
+	select {
+	case <-m.ready:
+	case <-time.After(10 * time.Second):
+		t.Fatal("BEGIN was never read back")
+	}
+	if err := x.discard(t.Context(), 0); err != nil {
+		t.Errorf("concurrent discard: %v", err)
+	}
+	if err := <-built; err == nil {
+		t.Fatal("build of a set discarded during its read-back sealed it")
+	}
+	f.kernel.mu.Lock()
+	descriptors := f.kernel.state[0].Descriptors
+	f.kernel.mu.Unlock()
+	x.mu.Lock()
+	tracked := len(x.slots)
+	x.mu.Unlock()
+	if descriptors != [2]sharedImageDescriptor{} || tracked != 0 {
+		t.Fatalf("after the overlapping discard: descriptors %+v, %d slots tracked", descriptors, tracked)
+	}
+	if err := x.health(); err != nil {
+		t.Fatalf("health after the overlapping discard: %v", err)
 	}
 }

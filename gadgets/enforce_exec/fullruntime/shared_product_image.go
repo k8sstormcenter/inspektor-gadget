@@ -162,10 +162,19 @@ type sharedImageResolving interface {
 // and its keys in insertion order (the kernel's present count is always a
 // prefix of them: KEYS and DELETE stop at the first key not APPLIED).
 type productImageSlot struct {
-	scope, handle uint64
-	descriptor    uint32
-	overlayDev    uint32
-	keys          []SharedImageLayerKey
+	// scope, descriptor, overlayDev and keys are fixed at creation.
+	scope      uint64
+	descriptor uint32
+	overlayDev uint32
+	keys       []SharedImageLayerKey
+	// handle is set once, under productImageIndex.mu, from the BUILDING
+	// read-back by begin or by a discard that overlaps it (a recycle):
+	// read it with handleOf.
+	handle uint64
+	// discarding serializes discards of this set (a recycle and the
+	// builder's cleanup): each reads the descriptor and runs its commands
+	// whole, and deleted is read and written under it.
+	discarding sync.Mutex
 	// deleted counts the keys exact DELETEs removed, from the front: the
 	// keys still present are keys[deleted : deleted+present].
 	deleted int
@@ -235,8 +244,25 @@ func (x *productImageIndex) state(slot uint32) (sharedImageBinding, error) {
 	return decodeSharedImageBinding(raw)
 }
 
+// handleOf is s's handle, read under mu (0: BEGIN not read back yet).
+func (x *productImageIndex) handleOf(s *productImageSlot) uint64 {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return s.handle
+}
+
+// adopt sets s's handle to h unless it is set already, and returns it.
+func (x *productImageIndex) adopt(s *productImageSlot, h uint64) uint64 {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if s.handle == 0 {
+		s.handle = h
+	}
+	return s.handle
+}
+
 func (x *productImageIndex) command(ctx context.Context, op, slot uint32, s *productImageSlot, expected uint32, keys []SharedImageLayerKey) (uint32, error) {
-	body, err := sharedProductImageBody(op, slot, s.descriptor, expected, s.overlayDev, s.scope, s.handle, keys)
+	body, err := sharedProductImageBody(op, slot, s.descriptor, expected, s.overlayDev, s.scope, x.handleOf(s), keys)
 	if err != nil {
 		return 0, err
 	}
@@ -294,7 +320,7 @@ func (x *productImageIndex) build(ctx context.Context, slot uint32, scope uint64
 	if err := x.fill(ctx, slot, s, layers); err != nil {
 		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.discardSet(context.WithoutCancel(ctx), slot, s)))
 	}
-	return s.handle, layers.OverlayDev, nil
+	return x.handleOf(s), layers.OverlayDev, nil
 }
 
 // begin picks a FREE descriptor, runs BEGIN and reserves the ledger cells.
@@ -358,13 +384,15 @@ func (x *productImageIndex) begin(ctx context.Context, slot uint32, scope uint64
 		return fail(fmt.Errorf("image begin read back %+v", d))
 	}
 	x.mu.Lock()
-	s.handle = d.Handle
-	forgotten := x.slots[slot] != s
+	if s.handle == 0 {
+		s.handle = d.Handle
+	}
+	forgotten := x.slots[slot] != s || s.handle != d.Handle
 	x.mu.Unlock()
 	if forgotten {
 		return fail(fmt.Errorf("slot %d image set discarded while BEGIN ran", slot))
 	}
-	if err := x.ledger.Reserve(slot, s.handle, uint64(len(keys))); err != nil {
+	if err := x.ledger.Reserve(slot, d.Handle, uint64(len(keys))); err != nil {
 		return nil, joinIfErr(err, x.discardSet(context.WithoutCancel(ctx), slot, s))
 	}
 	return s, nil
@@ -403,11 +431,12 @@ func (x *productImageIndex) fill(ctx context.Context, slot uint32, s *productIma
 // settle reconciles an UNCERTAIN key command (INSPECT), then records the
 // kernel's present count in the ledger and returns it.
 func (x *productImageIndex) settle(ctx context.Context, slot uint32, s *productImageSlot, code uint32, err error) (uint32, error) {
+	handle := x.handleOf(s)
 	if err == nil && code == sharedProductUncertain {
 		icode, ierr := x.command(ctx, sharedImageInspect, slot, s, 0, nil)
 		if ierr = sharedProductCodeError("image inspect", icode, ierr); ierr != nil {
 			x.mu.Lock()
-			s.fault = fmt.Errorf("slot %d image handle %d: %w: %w", slot, s.handle, errSharedImageUncertain, ierr)
+			s.fault = fmt.Errorf("slot %d image handle %d: %w: %w", slot, handle, errSharedImageUncertain, ierr)
 			x.mu.Unlock()
 		}
 	}
@@ -416,19 +445,19 @@ func (x *productImageIndex) settle(ctx context.Context, slot uint32, s *productI
 		return 0, rerr
 	}
 	d := state.Descriptors[s.descriptor]
-	if d.Handle != s.handle || d.Scope != s.scope {
-		return 0, fmt.Errorf("image descriptor %d of slot %d is no longer handle %d", s.descriptor, slot, s.handle)
+	if d.Handle != handle || d.Scope != s.scope {
+		return 0, fmt.Errorf("image descriptor %d of slot %d is no longer handle %d", s.descriptor, slot, handle)
 	}
 	if d.PendingSequence != 0 {
 		x.mu.Lock()
 		if s.fault == nil {
-			s.fault = fmt.Errorf("slot %d image handle %d: %w", slot, s.handle, errSharedImageUncertain)
+			s.fault = fmt.Errorf("slot %d image handle %d: %w", slot, handle, errSharedImageUncertain)
 		}
 		fault := s.fault
 		x.mu.Unlock()
 		return d.Present, fault
 	}
-	if err := x.ledger.SetPresent(slot, s.handle, uint64(d.Present)); err != nil {
+	if err := x.ledger.SetPresent(slot, handle, uint64(d.Present)); err != nil {
 		return d.Present, err
 	}
 	return d.Present, nil
@@ -454,20 +483,22 @@ func (x *productImageIndex) discardSet(ctx context.Context, slot uint32, s *prod
 	if s == nil {
 		return nil
 	}
+	s.discarding.Lock()
+	defer s.discarding.Unlock()
 	defer x.enter(slot)()
 	state, err := x.state(slot)
 	if err != nil {
 		return err
 	}
 	d := state.Descriptors[s.descriptor]
-	if s.handle == 0 && d.Phase != sharedImageFree && d.Scope == s.scope {
-		// A BEGIN that ran but was not read back (its call failed): the
-		// descriptor carries this set's scope, so the handle is its.
-		x.mu.Lock()
-		s.handle = d.Handle
-		x.mu.Unlock()
+	handle := x.handleOf(s)
+	if handle == 0 && d.Phase != sharedImageFree && d.Scope == s.scope {
+		// A BEGIN that ran but was not read back (its call failed, or
+		// begin's read-back still runs): the descriptor carries this
+		// set's scope, so the handle is its.
+		handle = x.adopt(s, d.Handle)
 	}
-	if d.Phase == sharedImageFree || d.Handle != s.handle {
+	if d.Phase == sharedImageFree || d.Handle != handle {
 		// Never begun in the kernel (or reclaimed already): nothing held.
 		return x.forget(slot, s)
 	}
@@ -481,7 +512,7 @@ func (x *productImageIndex) discardSet(ctx context.Context, slot uint32, s *prod
 		d = state.Descriptors[s.descriptor]
 	}
 	if d.References != 0 {
-		return fmt.Errorf("slot %d image handle %d is still referenced by %d snapshot records", slot, s.handle, d.References)
+		return fmt.Errorf("slot %d image handle %d is still referenced by %d snapshot records", slot, handle, d.References)
 	}
 	if d.Phase == sharedImageBuilding || d.Phase == sharedImageComplete {
 		code, err := x.command(ctx, sharedImageAbort, slot, s, 0, nil)
@@ -491,7 +522,7 @@ func (x *productImageIndex) discardSet(ctx context.Context, slot uint32, s *prod
 	}
 	present := int(d.Present)
 	if s.deleted+present > len(s.keys) {
-		return x.faulted(slot, s, fmt.Errorf("slot %d image handle %d has %d keys present after %d deletes, %d were inserted", slot, s.handle, present, s.deleted, len(s.keys)))
+		return x.faulted(slot, s, fmt.Errorf("slot %d image handle %d has %d keys present after %d deletes, %d were inserted", slot, handle, present, s.deleted, len(s.keys)))
 	}
 	for present > 0 {
 		start := s.deleted
@@ -503,7 +534,7 @@ func (x *productImageIndex) discardSet(ctx context.Context, slot uint32, s *prod
 		}
 		if code == sharedProductRefused {
 			// An owned key is absent: the exact accounting is broken.
-			return x.faulted(slot, s, fmt.Errorf("slot %d image handle %d: a present key was not deleted", slot, s.handle))
+			return x.faulted(slot, s, fmt.Errorf("slot %d image handle %d: a present key was not deleted", slot, handle))
 		}
 		if err == nil && code != sharedProductOK && code != sharedProductUncertain {
 			return sharedProductCodeError("image delete", code, nil)
