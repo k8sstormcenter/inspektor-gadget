@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"testing"
@@ -216,6 +217,34 @@ func liveEntries(t *testing.T) map[uint64]bool {
 	return live
 }
 
+// A network namespace of the host that cannot be read must not stop the
+// tracker: the gadgets that do not look at packets still need its map.
+func TestStartWithoutHostNetns(t *testing.T) {
+	utils.RequireRoot(t)
+	utils.HostInit(t)
+
+	stopAll()
+	hostNamespace = func(kind string) (uint64, error) {
+		if kind == "net" {
+			return 0, errors.New("no network namespace")
+		}
+		return readHostNamespace(kind)
+	}
+	t.Cleanup(func() { hostNamespace = readHostNamespace })
+
+	require.NoError(t, Start())
+	t.Cleanup(stopAll)
+	require.NotNil(t, Map())
+
+	vars := fakeVarSetter{}
+	SetFilterVars(vars)
+	require.Equal(t, fakeVarSetter{
+		gadgets.NestedMntNsMapName: Map(),
+		gadgets.FilterNestedName:   true,
+		gadgets.HostNetnsName:      uint32(0),
+	}, vars, "the packet filter drops packets without a socket record when it gets 0")
+}
+
 func TestTracker(t *testing.T) {
 	utils.RequireRoot(t)
 	utils.HostInit(t)
@@ -239,11 +268,14 @@ func TestTracker(t *testing.T) {
 		require.NotNil(t, Map(), "the first user still needs the tracker")
 	})
 
+	var st syscall.Stat_t
+	require.NoError(t, syscall.Stat(filepath.Join(host.HostProcFs, "1", "ns", "net"), &st))
 	vars := fakeVarSetter{}
 	SetFilterVars(vars)
 	require.Equal(t, fakeVarSetter{
 		gadgets.NestedMntNsMapName: Map(),
 		gadgets.FilterNestedName:   true,
+		gadgets.HostNetnsName:      uint32(st.Ino),
 	}, vars)
 
 	// The runner is a thread in a mount namespace of its own. It plays the

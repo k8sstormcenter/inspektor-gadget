@@ -85,6 +85,8 @@ type tracker struct {
 	nested *ebpf.Map
 	links  []link.Link
 	hostNs uint64
+	// hostNetns is the network namespace of the host, for SetFilterVars.
+	hostNetns uint32
 
 	// users counts the calls of Start that were not followed by Stop yet.
 	users int
@@ -122,10 +124,18 @@ var (
 )
 
 func hostMntns() (uint64, error) {
+	return hostNamespace("mnt")
+}
+
+// hostNamespace returns the id of a namespace of the host, read from
+// process 1. Tests replace it.
+var hostNamespace = readHostNamespace
+
+func readHostNamespace(kind string) (uint64, error) {
 	var st syscall.Stat_t
-	path := filepath.Join(host.HostProcFs, "1", "ns", "mnt")
+	path := filepath.Join(host.HostProcFs, "1", "ns", kind)
 	if err := syscall.Stat(path, &st); err != nil {
-		return 0, fmt.Errorf("reading the mount namespace of the host from %s: %w", path, err)
+		return 0, fmt.Errorf("reading the %s namespace of the host from %s: %w", kind, path, err)
 	}
 	return st.Ino, nil
 }
@@ -184,7 +194,8 @@ func load(hostNs uint64) (*tracker, error) {
 // process 1, and the processes of the host tell which namespaces are in use.
 //
 // When it returns an error nothing is loaded, and gadgets filter by the mount
-// namespaces of the known containers only.
+// namespaces of the known containers only. A network namespace of the host
+// that cannot be read is not an error: see hostNetns.
 func Start() error {
 	mu.Lock()
 	defer mu.Unlock()
@@ -198,10 +209,19 @@ func Start() error {
 	if err != nil {
 		return err
 	}
+	// Only the network gadgets need the network namespace of the host. Without
+	// it they drop the packets that have no socket record, and the tracker
+	// still serves the other gadgets.
+	netns, err := hostNamespace("net")
+	if err != nil {
+		log.Warnf("nested containers: no network events for nested containers that have a network namespace of their own: %v", err)
+		netns = 0
+	}
 	t, err := load(hostNs)
 	if err != nil {
 		return err
 	}
+	t.hostNetns = uint32(netns)
 
 	t.scan(readProcs(host.HostProcFs))
 
@@ -333,6 +353,18 @@ func SetFilterVars(vars VarSetter) {
 	}
 	vars.SetVar(gadgets.NestedMntNsMapName, m)
 	vars.SetVar(gadgets.FilterNestedName, true)
+	vars.SetVar(gadgets.HostNetnsName, hostNetns())
+}
+
+// hostNetns returns the network namespace of the host, or 0 when the tracker
+// does not run or could not read it.
+func hostNetns() uint32 {
+	mu.RLock()
+	defer mu.RUnlock()
+	if current == nil {
+		return 0
+	}
+	return current.hostNetns
 }
 
 // Resolve returns the nearest ancestor of the mount namespace mntns for which

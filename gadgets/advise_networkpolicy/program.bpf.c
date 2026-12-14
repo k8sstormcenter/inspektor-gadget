@@ -114,7 +114,7 @@ int ig_trace_net(struct __sk_buff *skb)
 	// pod even when the netns is shared by several pods (host network),
 	// since mntns_id is unique per container.
 	struct gadget_socket_value *skb_val = gadget_socket_lookup(skb);
-	if (gadget_should_discard_data_by_skb(skb_val))
+	if (gadget_should_discard_packet(skb, skb_val))
 		return 0;
 
 	struct event_t event = {};

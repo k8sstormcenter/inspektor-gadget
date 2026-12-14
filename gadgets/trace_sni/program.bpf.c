@@ -209,7 +209,7 @@ int ig_trace_sni(struct __sk_buff *skb)
 		return 0;
 
 	struct gadget_socket_value *skb_val = gadget_socket_lookup(skb);
-	if (gadget_should_discard_data_by_skb(skb_val))
+	if (gadget_should_discard_packet(skb, skb_val))
 		return 0;
 
 	struct event_t event = {

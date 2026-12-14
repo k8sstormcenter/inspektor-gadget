@@ -125,15 +125,16 @@ static __always_inline bool gadget_should_discard_data_current()
 }
 #endif
 
+// With nested containers, the network namespace of the host, set by user
+// space. 0 when it is not known.
+const volatile __u32 gadget_host_netns = 0;
+
 // gadget_should_discard_data_by_skb returns true if the gadget should skip this
 // event based on the fields of the skb_val struct.
 //
 // A packet without socket record (skb_val is NULL) has no process and no mount
-// namespace to compare. It is dropped when the gadget is filtered, with one
-// exception: with nested containers (gadget_filter_nested, see mntns_filter.h)
-// and no process filter, it is kept. A nested container with a network
-// namespace of its own sends its packets through the network namespace of the
-// selected container, where no socket matches them.
+// namespace to compare: it is dropped when the gadget is filtered. A gadget
+// that handles nested containers calls gadget_should_discard_packet() instead.
 static __always_inline bool
 gadget_should_discard_data_by_skb(struct gadget_socket_value *skb_val)
 {
@@ -143,14 +144,39 @@ gadget_should_discard_data_by_skb(struct gadget_socket_value *skb_val)
 		    targ_uid != GADGET_INVALID_ID ||
 		    targ_gid != GADGET_INVALID_ID || targ_comm[0] != '\0')
 			return true;
-		// drop the packet if it is filtered by container, unless it can
-		// come from a nested container
-		return gadget_filter_by_mntns && !gadget_filter_nested;
+		// drop the packet if it is filtered by container
+		return gadget_filter_by_mntns;
 	}
 
 	return gadget_should_discard_data(
 		skb_val->mntns, skb_val->pid_tgid >> 32, skb_val->pid_tgid,
 		skb_val->task, skb_val->uid_gid, skb_val->uid_gid >> 32);
+}
+
+// gadget_should_discard_packet is gadget_should_discard_data_by_skb() for a
+// gadget that handles nested containers (gadget_filter_nested, see
+// mntns_filter.h). skb_val is the socket record of the packet skb, or NULL.
+//
+// A nested container with a network namespace of its own sends its packets
+// through the network namespace of the selected container, where no socket
+// matches them. So with nested containers and no process filter, a packet
+// without socket record is kept, except in the network namespace of the host:
+// that one forwards the packets of every container of the node. When the
+// network namespace of the host is not known, the packet is dropped.
+static __always_inline bool
+gadget_should_discard_packet(const struct __sk_buff *skb,
+			     struct gadget_socket_value *skb_val)
+{
+	if (skb_val || !gadget_filter_by_mntns || !gadget_filter_nested)
+		return gadget_should_discard_data_by_skb(skb_val);
+
+	if (targ_pid != 0 || targ_tid != 0 || targ_uid != GADGET_INVALID_ID ||
+	    targ_gid != GADGET_INVALID_ID || targ_comm[0] != '\0')
+		return true;
+
+	// cb[0] is the network namespace the gadget runs in, set by the
+	// dispatcher.
+	return gadget_host_netns == 0 || skb->cb[0] == gadget_host_netns;
 }
 
 #endif

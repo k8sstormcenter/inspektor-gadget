@@ -115,10 +115,10 @@ host and the one of an ordinary container have no entry.
 
 ## Network gadgets
 
-A network gadget (`trace_dns`, `trace_sni`, `tcpdump`, ...) is attached to the
-network namespace of each selected container, and filters a packet on the
-socket record of the socket enricher
-(`gadget_should_discard_data_by_skb()` in `include/gadget/filter.h`).
+A network gadget (`trace_dns`, `trace_sni`, `advise_networkpolicy`) is
+attached to the network namespace of each selected container, and filters a
+packet on the socket record of the socket enricher
+(`gadget_should_discard_packet()` in `include/gadget/filter.h`).
 
 | Nested container | What happens |
 | --- | --- |
@@ -128,10 +128,33 @@ socket record of the socket enricher
 A process filter (pid, tid, uid, gid, command name) still drops a packet
 without socket record: there is no process to compare.
 
-Keeping these packets is not limited to nested containers. With the option, a
-gadget shows every packet without socket record that passes the network
-namespaces it is attached to. For a selected container that uses the network
-namespace of the host, this is all the traffic that the node forwards.
+Keeping these packets is not limited to nested containers: the gadget keeps
+every packet without socket record that passes a network namespace it is
+attached to. In the network namespace of a pod, these are the packets of its
+nested containers.
+
+### The network namespace of the host
+
+The network namespace of the host forwards the packets of every container of
+the node. So there a packet without socket record is not kept: the tracker
+reads the network namespace of the host when it starts,
+`nestedcontainers.SetFilterVars()` gives it to the gadget in the variable
+`gadget_host_netns` (`gadgets.HostNetnsName`), and the filter compares it with
+the network namespace the gadget runs in. When the variable is not set, the
+packet is dropped too. A tracker that cannot read the network namespace of the
+host logs a warning and still starts: only the packets without socket record
+are lost, the other events of nested containers are kept.
+
+For a selected container that uses the network namespace of the host (a pod
+with `hostNetwork`), a nested container with a network namespace of its own
+therefore has no network events. Its other events are not affected, and a
+nested container that shares the network namespace of the host is traced with
+its process.
+
+A gadget that calls `gadget_should_discard_data_by_skb()` drops every packet
+without socket record when it is filtered by container, with or without the
+option. To see nested containers with a network namespace of their own, it
+calls `gadget_should_discard_packet()`.
 
 ## The option
 
@@ -203,7 +226,7 @@ task in `/proc` once a minute.
 | --- | --- |
 | `pkg/nestedcontainers` (`TestTracker`, `TestTrackerScan`, `TestCleanup`, `TestDeleteGeneration`, `TestLiveMntns`, `TestResolve`, `TestEdgesFromProcs`, `TestAncestorsFromEdges`, `TestMapSpec`, `TestStartOrWarnFailure`) | The tracker with `unshare()` and with `clone()`, counted starts, the scan of `/proc`, generations, the cleanup and its grace period, a tracker that cannot start |
 | `TestTraceExecNested`, `TestTraceExecNestedGeneration` (`gadgets/trace_exec/test/unit`) | The filter: option off, on, two levels, a gadget that does not select the ancestor, an ancestor ID that belonged to another namespace, an ancestor without entry |
-| `TestTraceDnsNested` (`gadgets/trace_dns/test/unit`) | The packet filter: a socket in the same network namespace, a packet without socket record, a process filter |
+| `TestTraceDnsNested` (`gadgets/trace_dns/test/unit`) | The packet filter: a socket in the same network namespace, a packet without socket record, the network namespace of the host, a process filter |
 | `TestDisableNestedFilterWithoutMapShrinks`, `TestDisableNestedFilterWithoutMapVariable` (`pkg/operators/ebpf`) | The one-entry map and the filter that stays off when the map is not replaced |
 | `TestEnrichNestedMntns`, `TestEnrichNestedMntnsRemovedContainer`, `TestEnrichEventByNestedMntns` (`pkg/container-collection`) | Container fields of nested events, also after the outer container was removed |
 | `TestLocalManagerNestedContainers` (`pkg/operators/localmanager`) | The parameter starts and stops the tracker |
@@ -259,6 +282,8 @@ All events carry the container and pod of the outer container.
   more than 16384 namespaces created inside containers within about two
   minutes, an idle container with an idle nested container can lose its
   entry, and the nested container is then dropped by the filter.
+- A nested container with a network namespace of its own, inside a container
+  that uses the network namespace of the host, has no network events.
 - A nested process whose parents ended before the tracker started is not found
   by the scan.
 - Only `MaxDepth` (4) ancestors are kept, the oldest ones.

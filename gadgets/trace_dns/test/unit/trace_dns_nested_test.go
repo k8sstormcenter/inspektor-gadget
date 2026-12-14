@@ -72,6 +72,14 @@ func sendWithoutSocketRecord(payload []byte) error {
 	return syscall.Sendto(fd, udp, 0, &syscall.SockaddrInet4{Port: 53, Addr: [4]byte{127, 0, 0, 1}})
 }
 
+type hostNetnsKind int
+
+const (
+	hostNetnsOther hostNetnsKind = iota
+	hostNetnsAttached
+	hostNetnsUnknown
+)
+
 // TestTraceDnsNested checks the filter of a network gadget with nested
 // containers. The gadget is attached to the network namespace of the test. The
 // runner plays the selected container; it keeps that network namespace and
@@ -81,6 +89,10 @@ func TestTraceDnsNested(t *testing.T) {
 
 	require.NoError(t, nestedcontainers.Start())
 	t.Cleanup(nestedcontainers.Stop)
+
+	var st syscall.Stat_t
+	require.NoError(t, syscall.Stat("/proc/self/ns/net", &st))
+	ownNetns := uint32(st.Ino)
 
 	type attacher interface {
 		AttachContainer(container *containercollection.Container) error
@@ -98,6 +110,10 @@ func TestTraceDnsNested(t *testing.T) {
 		socketRecord bool
 		// commFilter: the gadget is also filtered on a command name.
 		commFilter bool
+		// hostNetns: what the gadget gets as the network namespace of the
+		// host: another one than the one it is attached to, the one it is
+		// attached to, or none.
+		hostNetns hostNetnsKind
 		// wantFromChild: an event with the process of the child.
 		wantFromChild bool
 		// wantNoProcess: events without process (no socket record). Only
@@ -106,11 +122,21 @@ func TestTraceDnsNested(t *testing.T) {
 	}{
 		"same_netns_off": {selectRunner: true, socketRecord: true},
 		"same_netns_on":  {nested: true, selectRunner: true, socketRecord: true, wantFromChild: true},
+		// A packet with socket record is filtered the same way in the
+		// network namespace of the host.
+		"same_netns_on_host_netns": {nested: true, selectRunner: true, socketRecord: true, hostNetns: hostNetnsAttached, wantFromChild: true},
 		// Another gadget selects the runner, this one does not: the socket
 		// of the child is not below a selected mount namespace.
 		"same_netns_other_tracer": {nested: true, socketRecord: true},
 		"no_socket_record_off":    {selectRunner: true},
 		"no_socket_record_on":     {nested: true, selectRunner: true, wantNoProcess: true},
+		// The network namespace of the host forwards the packets of every
+		// container of the node: there a packet without socket record is
+		// not kept.
+		"no_socket_record_on_host_netns": {nested: true, selectRunner: true, hostNetns: hostNetnsAttached},
+		// Without the network namespace of the host, nothing tells that
+		// the gadget is not attached to it.
+		"no_socket_record_on_unknown_host_netns": {nested: true, selectRunner: true, hostNetns: hostNetnsUnknown},
 		// A packet without socket record has no process to compare.
 		"no_socket_record_on_comm": {nested: true, selectRunner: true, commFilter: true},
 	}
@@ -157,6 +183,12 @@ func TestTraceDnsNested(t *testing.T) {
 			}
 			if testCase.nested {
 				opts.NestedMntnsMap = nestedcontainers.Map()
+				switch testCase.hostNetns {
+				case hostNetnsOther:
+					opts.HostNetns = ownNetns + 1
+				case hostNetnsAttached:
+					opts.HostNetns = ownNetns
+				}
 			}
 			gadgetRunner := gadgetrunner.NewGadgetRunner(t, opts)
 			gadgetRunner.RunGadget()

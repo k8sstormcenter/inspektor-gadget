@@ -352,6 +352,9 @@ func (i *ebpfInstance) analyze(gadgetCtx operators.GadgetContext, paramValues ap
 				if s == gadgets.FilterNestedName {
 					return gadgets.FilterNestedName, true
 				}
+				if s == gadgets.HostNetnsName {
+					return gadgets.HostNetnsName, true
+				}
 				return hasPrefix(varPrefix)(s)
 			},
 			validator:    nil,
