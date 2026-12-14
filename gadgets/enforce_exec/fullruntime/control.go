@@ -127,6 +127,19 @@ func (w *controlThread) unavailable() error {
 	return ErrControlClosed
 }
 
+// closed reports whether the thread stopped or is stopping (closed, or
+// failed): no further command runs on it.
+func (w *controlThread) closed() bool {
+	select {
+	case <-w.done:
+		return true
+	case <-w.stop:
+		return true
+	default:
+		return w.failure.Load() != nil
+	}
+}
+
 func (w *controlThread) do(ctx context.Context, fn func() error) error {
 	err, canceled, accepted := w.doJoined(ctx, fn, false)
 	if !accepted {

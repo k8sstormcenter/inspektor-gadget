@@ -772,3 +772,49 @@ func TestProductCommanderClassChangeCensusRouteNotInForce(t *testing.T) {
 		}
 	})
 }
+
+// TestProductCommanderClassChangeCensusFailureRouteChanged: a census that
+// fails while the route changes (its generation moved) or on a closed admin
+// thread is not ErrSharedRevisionNotCommitted: the previous route is not
+// proven in force.
+func TestProductCommanderClassChangeCensusFailureRouteChanged(t *testing.T) {
+	strict := func(t *testing.T, f *sharedCommanderFixture) error {
+		_, err := f.cmd.revise(t.Context(), 0, 100, sharedClassChangeTestPolicy(t, sharedClassStrict, 1, true))
+		return err
+	}
+	t.Run("route generation moved", func(t *testing.T) {
+		f := newSharedCommanderFixture(t)
+		installSharedClassChangeKernel(t, f, sharedClassAudit)
+		census := f.fakes[sharedClassChangeCensusCommand]
+		census.respondOut = func(r, out []byte) uint32 {
+			raw, err := f.routes.LookupBytes(uint32(0))
+			if err != nil {
+				t.Error(err)
+			}
+			binary.LittleEndian.PutUint64(raw[24:], binary.LittleEndian.Uint64(raw[24:])+1)
+			f.routes.set(0, raw)
+			return sharedProductInvariant
+		}
+		if err := strict(t, f); err == nil || errors.Is(err, ErrSharedRevisionNotCommitted) {
+			t.Fatalf("revise: %v, want an error without ErrSharedRevisionNotCommitted", err)
+		}
+	})
+	t.Run("closed admin thread", func(t *testing.T) {
+		f := newSharedCommanderFixture(t)
+		installSharedClassChangeKernel(t, f, sharedClassAudit)
+		if err := f.cmd.control.close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := strict(t, f); !errors.Is(err, ErrControlClosed) || errors.Is(err, ErrSharedRevisionNotCommitted) {
+			t.Fatalf("revise: %v, want ErrControlClosed without ErrSharedRevisionNotCommitted", err)
+		}
+	})
+	t.Run("ACTIVE route unchanged: still not committed", func(t *testing.T) {
+		f := newSharedCommanderFixture(t)
+		installSharedClassChangeKernel(t, f, sharedClassAudit)
+		f.fakes[sharedClassChangeCensusCommand].respondOut = func(r, out []byte) uint32 { return sharedProductInvariant }
+		if err := strict(t, f); !errors.Is(err, ErrSharedRevisionNotCommitted) {
+			t.Fatalf("revise: %v, want ErrSharedRevisionNotCommitted", err)
+		}
+	})
+}

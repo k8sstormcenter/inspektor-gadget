@@ -152,7 +152,8 @@ var errSharedPublishUnknown = errors.New("publication outcome unknown")
 // reply, a cancelled context or a failed undo proves the kernel did not
 // commit it; or the publish never reached the kernel; or a class-change
 // census failed (transport, context, code or reply) on a route it had read
-// ACTIVE for the binding's cgroup. A census that finds the route free,
+// ACTIVE for the binding's cgroup, read again unchanged after the failure,
+// with the admin thread still running. A census that finds the route free,
 // another cgroup's or not ACTIVE (ErrSharedRouteFree,
 // ErrSharedRetryableRefusal) is returned without it.
 var ErrSharedRevisionNotCommitted = errors.New("revision not committed")

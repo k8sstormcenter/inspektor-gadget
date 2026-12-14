@@ -287,25 +287,25 @@ func (x *productImageIndex) build(ctx context.Context, slot uint32, scope uint64
 	if err != nil {
 		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, err)
 	}
-	handle, err := x.begin(ctx, slot, scope, layers.OverlayDev, keys)
+	s, err := x.begin(ctx, slot, scope, layers.OverlayDev, keys)
 	if err != nil {
 		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, err)
 	}
-	if err := x.fill(ctx, slot, layers); err != nil {
-		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.discard(context.WithoutCancel(ctx), slot)))
+	if err := x.fill(ctx, slot, s, layers); err != nil {
+		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.discardSet(context.WithoutCancel(ctx), slot, s)))
 	}
-	return handle, layers.OverlayDev, nil
+	return s.handle, layers.OverlayDev, nil
 }
 
 // begin picks a FREE descriptor, runs BEGIN and reserves the ledger cells.
 // The handle is BEGIN's own authenticated sequence, read back.
-func (x *productImageIndex) begin(ctx context.Context, slot uint32, scope uint64, overlayDev uint32, keys []SharedImageLayerKey) (uint64, error) {
+func (x *productImageIndex) begin(ctx context.Context, slot uint32, scope uint64, overlayDev uint32, keys []SharedImageLayerKey) (*productImageSlot, error) {
 	if len(keys) == 0 {
-		return 0, fmt.Errorf("no lower layer keys")
+		return nil, fmt.Errorf("no lower layer keys")
 	}
 	before, err := x.state(slot)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	index := uint32(2)
 	for i, d := range before.Descriptors {
@@ -315,28 +315,36 @@ func (x *productImageIndex) begin(ctx context.Context, slot uint32, scope uint64
 		}
 	}
 	if index == 2 {
-		return 0, fmt.Errorf("slot %d has no FREE image descriptor", slot)
+		return nil, fmt.Errorf("slot %d has no FREE image descriptor", slot)
 	}
 	s := &productImageSlot{scope: scope, descriptor: index, overlayDev: overlayDev, keys: keys}
 	// Tracked from BEGIN on (handle 0 until read back): a BEGIN the kernel
 	// ran but whose call failed (ctx ended) is found by discard, by scope.
+	// Image operations on a slot are not serialized (a recycle discards
+	// outside any slot lock), so a concurrent discard can forget s before
+	// BEGIN runs: begin checks it after the read-back.
 	x.mu.Lock()
 	x.slots[slot] = s
 	x.mu.Unlock()
-	fail := func(err error) (uint64, error) {
+	fail := func(err error) (*productImageSlot, error) {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTeardownTimeout)
 		defer cancel()
-		if derr := x.discard(cleanup, slot); derr != nil {
-			// Still tracked: the slot's next build discards it first;
+		if derr := x.discardSet(cleanup, slot, s); derr != nil {
+			// Kept tracked: the slot's next build discards it first;
 			// health reports it (Degraded) until then.
-			return 0, joinIfErr(err, x.faulted(slot, s, fmt.Errorf("slot %d image set of a failed BEGIN not discarded: %w", slot, derr)))
+			x.mu.Lock()
+			if x.slots[slot] == nil {
+				x.slots[slot] = s
+			}
+			x.mu.Unlock()
+			return nil, joinIfErr(err, x.faulted(slot, s, fmt.Errorf("slot %d image set of a failed BEGIN not discarded: %w", slot, derr)))
 		}
-		return 0, err
+		return nil, err
 	}
 	code, err := x.command(ctx, sharedImageBegin, slot, s, uint32(len(keys)), nil)
 	if err == nil && code != sharedProductOK {
 		// Refused: the kernel created nothing.
-		return 0, joinIfErr(sharedProductCodeError("image begin", code, nil), x.forget(slot, s))
+		return nil, joinIfErr(sharedProductCodeError("image begin", code, nil), x.forget(slot, s))
 	}
 	if err != nil {
 		return fail(sharedProductCodeError("image begin", code, err))
@@ -351,18 +359,19 @@ func (x *productImageIndex) begin(ctx context.Context, slot uint32, scope uint64
 	}
 	x.mu.Lock()
 	s.handle = d.Handle
+	forgotten := x.slots[slot] != s
 	x.mu.Unlock()
-	if err := x.ledger.Reserve(slot, s.handle, uint64(len(keys))); err != nil {
-		return 0, joinIfErr(err, x.discard(context.WithoutCancel(ctx), slot))
+	if forgotten {
+		return fail(fmt.Errorf("slot %d image set discarded while BEGIN ran", slot))
 	}
-	return s.handle, nil
+	if err := x.ledger.Reserve(slot, s.handle, uint64(len(keys))); err != nil {
+		return nil, joinIfErr(err, x.discardSet(context.WithoutCancel(ctx), slot, s))
+	}
+	return s, nil
 }
 
 // fill inserts the keys (16 per command), re-attests and seals.
-func (x *productImageIndex) fill(ctx context.Context, slot uint32, layers *SharedImageLayers) error {
-	x.mu.Lock()
-	s := x.slots[slot]
-	x.mu.Unlock()
+func (x *productImageIndex) fill(ctx context.Context, slot uint32, s *productImageSlot, layers *SharedImageLayers) error {
 	for start := 0; start < len(s.keys); {
 		end := min(start+sharedImageKeysPerCommand, len(s.keys))
 		code, err := x.command(ctx, sharedImageKeys, slot, s, 0, s.keys[start:end])
@@ -434,13 +443,18 @@ func (x *productImageIndex) discard(ctx context.Context, slot uint32) error {
 	if x == nil {
 		return nil
 	}
-	defer x.enter(slot)()
 	x.mu.Lock()
 	s := x.slots[slot]
 	x.mu.Unlock()
+	return x.discardSet(ctx, slot, s)
+}
+
+// discardSet is discard of the set s of slot (nil: nothing).
+func (x *productImageIndex) discardSet(ctx context.Context, slot uint32, s *productImageSlot) error {
 	if s == nil {
 		return nil
 	}
+	defer x.enter(slot)()
 	state, err := x.state(slot)
 	if err != nil {
 		return err

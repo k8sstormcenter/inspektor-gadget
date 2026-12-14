@@ -841,3 +841,36 @@ func TestSharedProductImageBeginDiscardFails(t *testing.T) {
 		t.Fatalf("health after the retry: %v", err)
 	}
 }
+
+// TestSharedProductImageDiscardDuringBegin: a concurrent discard of the
+// slot (a recycle) that runs before BEGIN forgets the set; begin finds that
+// after its read-back and discards the descriptor BEGIN made, so nothing is
+// left BUILDING or untracked, and fill never runs on a forgotten set.
+func TestSharedProductImageDiscardDuringBegin(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 3)
+	f.fakes[sharedImageCommand].respond = func(r []byte) uint32 {
+		if binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) == sharedImageBegin {
+			// The descriptor is still FREE: discard reads and forgets only.
+			if err := f.cmd.image.discard(t.Context(), 0); err != nil {
+				t.Errorf("concurrent discard: %v", err)
+			}
+		}
+		return f.kernel.command(r)
+	}
+	if _, _, err := f.cmd.image.build(t.Context(), 0, 10, sharedImageTestInit); err == nil {
+		t.Fatal("build of a set discarded during BEGIN sealed it")
+	}
+	f.kernel.mu.Lock()
+	descriptors := f.kernel.state[0].Descriptors
+	f.kernel.mu.Unlock()
+	f.cmd.image.mu.Lock()
+	tracked := len(f.cmd.image.slots)
+	f.cmd.image.mu.Unlock()
+	if descriptors != [2]sharedImageDescriptor{} || tracked != 0 {
+		t.Fatalf("after the discard during BEGIN: descriptors %+v, %d slots tracked", descriptors, tracked)
+	}
+	f.fakes[sharedImageCommand].respond = f.kernel.command
+	if handle, _, err := f.cmd.image.build(t.Context(), 0, 20, sharedImageTestInit); err != nil || handle == 0 {
+		t.Fatalf("next build: handle %d %v", handle, err)
+	}
+}
