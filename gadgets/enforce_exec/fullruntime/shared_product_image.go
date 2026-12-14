@@ -318,7 +318,7 @@ func (x *productImageIndex) build(ctx context.Context, slot uint32, scope uint64
 		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, err)
 	}
 	if err := x.fill(ctx, slot, s, layers); err != nil {
-		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.discardSet(context.WithoutCancel(ctx), slot, s)))
+		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.teardown(ctx, slot, s)))
 	}
 	return x.handleOf(s), layers.OverlayDev, nil
 }
@@ -353,19 +353,7 @@ func (x *productImageIndex) begin(ctx context.Context, slot uint32, scope uint64
 	x.slots[slot] = s
 	x.mu.Unlock()
 	fail := func(err error) (*productImageSlot, error) {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTeardownTimeout)
-		defer cancel()
-		if derr := x.discardSet(cleanup, slot, s); derr != nil {
-			// Kept tracked: the slot's next build discards it first;
-			// health reports it (Degraded) until then.
-			x.mu.Lock()
-			if x.slots[slot] == nil {
-				x.slots[slot] = s
-			}
-			x.mu.Unlock()
-			return nil, joinIfErr(err, x.faulted(slot, s, fmt.Errorf("slot %d image set of a failed BEGIN not discarded: %w", slot, derr)))
-		}
-		return nil, err
+		return nil, joinIfErr(err, x.teardown(ctx, slot, s))
 	}
 	code, err := x.command(ctx, sharedImageBegin, slot, s, uint32(len(keys)), nil)
 	if err == nil && code != sharedProductOK {
@@ -393,7 +381,7 @@ func (x *productImageIndex) begin(ctx context.Context, slot uint32, scope uint64
 		return fail(fmt.Errorf("slot %d image set discarded while BEGIN ran", slot))
 	}
 	if err := x.ledger.Reserve(slot, d.Handle, uint64(len(keys))); err != nil {
-		return nil, joinIfErr(err, x.discardSet(context.WithoutCancel(ctx), slot, s))
+		return fail(err)
 	}
 	return s, nil
 }
@@ -476,6 +464,40 @@ func (x *productImageIndex) discard(ctx context.Context, slot uint32) error {
 	s := x.slots[slot]
 	x.mu.Unlock()
 	return x.discardSet(ctx, slot, s)
+}
+
+// teardown discards the set s of a failed build or publication with a
+// context of its own, bounded by sharedTeardownTimeout, so the caller's
+// ended context never leaves it held. If that fails, s stays tracked with
+// a fault: the slot's next build discards it first, and health reports it
+// (Degraded) until then.
+func (x *productImageIndex) teardown(ctx context.Context, slot uint32, s *productImageSlot) error {
+	if s == nil {
+		return nil
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTeardownTimeout)
+	defer cancel()
+	err := x.discardSet(cleanup, slot, s)
+	if err == nil {
+		return nil
+	}
+	x.mu.Lock()
+	if x.slots[slot] == nil {
+		x.slots[slot] = s
+	}
+	x.mu.Unlock()
+	return x.faulted(slot, s, fmt.Errorf("slot %d image set of a failed build or publication not discarded: %w", slot, err))
+}
+
+// teardownSlot is teardown of the slot's tracked set (nil: nothing).
+func (x *productImageIndex) teardownSlot(ctx context.Context, slot uint32) error {
+	if x == nil {
+		return nil
+	}
+	x.mu.Lock()
+	s := x.slots[slot]
+	x.mu.Unlock()
+	return x.teardown(ctx, slot, s)
 }
 
 // discardSet is discard of the set s of slot (nil: nothing).
@@ -602,6 +624,13 @@ func (x *productImageIndex) health() error {
 			continue
 		}
 		ledgerErr := x.ledger.CheckKernel(slot, state.present())
+		for i, d := range state.Descriptors {
+			// CheckKernel compares present counts only: a set with no key
+			// present yet (BUILDING) and no ledger entry would pass it.
+			if _, ok := x.ledger.Entry(slot, d.Handle); d.Phase != sharedImageFree && !ok {
+				ledgerErr = errors.Join(ledgerErr, fmt.Errorf("%w: slot %d descriptor %d handle %d (phase %d) has no ledger entry", ErrSharedImageLedger, slot, i, d.Handle, d.Phase))
+			}
+		}
 		if after, idle := x.quiescent(slot); !idle || after != generation {
 			continue
 		}

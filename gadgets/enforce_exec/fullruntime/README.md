@@ -1788,9 +1788,13 @@ its own, bounded by a short timeout, so the caller's ended context never
 leaves it LOADING. A BEGIN the kernel refused leaves the object FREE, and
 nothing is held. The image index does the same for its BEGIN: the
 set is tracked by its scope from BEGIN on, so a BEGIN whose call failed
-after the kernel ran it is found and discarded at once. If that discard
-fails too, the set stays tracked, the slot's next build discards it
-first, and health reports it (Degraded) until it is released. A recycle
+after the kernel ran it is found and discarded at once. Every discard of
+a failed build or publication (BEGIN, the ledger reservation, the keys,
+the publish) and of a recycle runs with a context of its own, bounded by
+the same timeout. If it fails, the set stays tracked with a fault, the
+slot's next build discards it first, and health reports it (Degraded)
+until it is released. Health also reports any image descriptor in use
+that no ledger entry accounts for. A recycle
 can discard the slot while its BEGIN runs: the set's handle is set once,
 by whichever of the two reads the BUILDING descriptor first, and the
 discards of one set run one at a time, so the second finds it FREE. If the abort itself fails, the object is kept as an orphan and

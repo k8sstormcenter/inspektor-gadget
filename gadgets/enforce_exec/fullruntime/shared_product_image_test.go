@@ -936,3 +936,88 @@ func TestSharedProductImageDiscardOverlapsBeginReadBack(t *testing.T) {
 		t.Fatalf("health after the overlapping discard: %v", err)
 	}
 }
+
+// TestSharedProductImageReserveFailureDiscardFails: the ledger refuses the
+// set BEGIN made (here: more keys than the per-binding quota) and its
+// discard fails too (ABORT errors). The set stays tracked with a fault, so
+// health reports it, and the slot's next build discards it first.
+func TestSharedProductImageReserveFailureDiscardFails(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 3)
+	x := f.cmd.image
+	ledger, err := newSharedImageLedger(2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.ledger = ledger
+	abortFails := true
+	f.fakes[sharedImageCommand].respond = func(r []byte) uint32 {
+		if abortFails && binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) == sharedImageAbort {
+			return sharedProductInvariant
+		}
+		return f.kernel.command(r)
+	}
+	if _, _, err := x.build(t.Context(), 0, 10, sharedImageTestInit); !errors.Is(err, ErrSharedImageLedger) {
+		t.Fatalf("build over the ledger quota: %v", err)
+	}
+	x.mu.Lock()
+	tracked := x.slots[0]
+	x.mu.Unlock()
+	if tracked == nil {
+		t.Fatal("set of a failed reserve whose discard failed is not tracked")
+	}
+	if err := x.health(); err == nil {
+		t.Fatal("undiscarded set of a failed reserve not reported by health")
+	}
+	abortFails = false
+	x.ledger, _ = newSharedImageLedger(16, 16)
+	if handle, _, err := x.build(t.Context(), 0, 20, sharedImageTestInit); err != nil || handle == 0 {
+		t.Fatalf("next build: handle %d %v", handle, err)
+	}
+	if err := x.health(); err != nil {
+		t.Fatalf("health after the next build: %v", err)
+	}
+}
+
+// TestSharedProductImageHealthDescriptorWithoutLedgerEntry: a quiescent
+// slot with a BUILDING descriptor that no ledger entry accounts for (no key
+// present yet, so the present counts agree) is reported.
+func TestSharedProductImageHealthDescriptorWithoutLedgerEntry(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 3)
+	f.kernel.mu.Lock()
+	f.kernel.state[0].Descriptors[0] = sharedImageDescriptor{Scope: 10, Handle: 7, Expected: 3, Phase: sharedImageBuilding}
+	f.kernel.mu.Unlock()
+	if err := f.cmd.image.health(); !errors.Is(err, ErrSharedImageLedger) {
+		t.Fatalf("BUILDING descriptor without a ledger entry: health %v", err)
+	}
+}
+
+// TestSharedProductImageRecycleReclaimFails: a recycle whose image discard
+// fails (RECLAIM errors after the exact deletes) keeps the set charged and
+// reports it (Degraded) until the slot's next publication discards it.
+func TestSharedProductImageRecycleReclaimFails(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 3)
+	policy, _ := sharedCompiledTestPolicy(t)
+	if code, err := f.cmd.publishFirst(t.Context(), 1, 0xc0, policy, sharedImageTestInit); err != nil || code != sharedProductOK {
+		t.Fatalf("publish: %d %v", code, err)
+	}
+	reclaimFails := true
+	f.fakes[sharedImageCommand].respond = func(r []byte) uint32 {
+		if reclaimFails && binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) == sharedImageReclaim {
+			return sharedProductInvariant
+		}
+		return f.kernel.command(r)
+	}
+	if code, err := f.cmd.recycle(t.Context(), 1); err != nil || code != sharedProductOK {
+		t.Fatalf("recycle: %d %v", code, err)
+	}
+	if err := f.cmd.image.health(); err == nil {
+		t.Fatal("image set of a recycle whose RECLAIM failed not reported by health")
+	}
+	reclaimFails = false
+	if code, err := f.cmd.publishFirst(t.Context(), 1, 0xc1, policy, sharedImageTestInit); err != nil || code != sharedProductOK {
+		t.Fatalf("next publish: %d %v", code, err)
+	}
+	if err := f.cmd.image.health(); err != nil {
+		t.Fatalf("health after the next publish: %v", err)
+	}
+}

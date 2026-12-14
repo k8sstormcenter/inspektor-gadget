@@ -485,7 +485,11 @@ func joinIfErr(err, cleanup error) error {
 
 // discard releases the object of a failed publication; one whose release
 // fails is kept as an orphan (still held) and retried by the next stage.
+// Every call is bounded by sharedTeardownTimeout: callers pass the
+// WithoutCancel context of an operation whose own context may have ended.
 func (c *productCommander) discard(ctx context.Context, object uint32) {
+	ctx, cancel := context.WithTimeout(ctx, sharedTeardownTimeout)
+	defer cancel()
 	if !c.release(ctx, object) {
 		c.mu.Lock()
 		c.orphans = append(c.orphans, object)
@@ -604,11 +608,11 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 	}
 	execMap, err := sharedExecMapFlags(policy.ExecMap, policy.Source, imageHandle)
 	if err != nil {
-		return 0, joinIfErr(fmt.Errorf("publish slot %d: %w", slot, err), c.image.discard(context.WithoutCancel(ctx), slot))
+		return 0, joinIfErr(fmt.Errorf("publish slot %d: %w", slot, err), c.image.teardownSlot(ctx, slot))
 	}
 	object, generation, err := c.stage(ctx, compiled)
 	if err != nil {
-		return 0, joinIfErr(err, c.image.discard(context.WithoutCancel(ctx), slot))
+		return 0, joinIfErr(err, c.image.teardownSlot(ctx, slot))
 	}
 	defer c.settle(object)
 	// M4: one policy per binding, so the slot's epoch-bank cell is its own
@@ -620,7 +624,7 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 	})
 	if err != nil {
 		c.discard(context.WithoutCancel(ctx), object)
-		return 0, joinIfErr(err, c.image.discard(context.WithoutCancel(ctx), slot))
+		return 0, joinIfErr(err, c.image.teardownSlot(ctx, slot))
 	}
 	code, err := c.control.runAnswered(ctx, "opaque_real_route_publish", body)
 	record := func() {
@@ -639,11 +643,11 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 		// Refused: BPF undid everything it did, the image reference
 		// included (the set is RETIRING or was never referenced): free it.
 		c.discard(context.WithoutCancel(ctx), object)
-		return code, c.image.discard(context.WithoutCancel(ctx), slot)
+		return code, c.image.teardownSlot(ctx, slot)
 	case errors.Is(err, errSharedCommandNotRun):
 		// The kernel never saw the publish: nothing to read back.
 		c.discard(context.WithoutCancel(ctx), object)
-		return code, joinIfErr(err, c.image.discard(context.WithoutCancel(ctx), slot))
+		return code, joinIfErr(err, c.image.teardownSlot(ctx, slot))
 	}
 	// Outcome unknown (lost reply, or an undo that failed): the route read
 	// back decides (review M2). Only this node's own scope and cgroup on a
@@ -653,7 +657,7 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 	switch {
 	case readErr == nil && route.State.Phase == 0:
 		c.discard(context.WithoutCancel(ctx), object)
-		return code, joinIfErr(err, c.image.discard(context.WithoutCancel(ctx), slot))
+		return code, joinIfErr(err, c.image.teardownSlot(ctx, slot))
 	case readErr == nil && err != nil && route.State.Scope == scope && route.State.Cgroup == cgroup:
 		// Committed, then the reply was lost: record it (scope, object,
 		// identity; the epoch is the compiled one this request carried),
@@ -1251,7 +1255,7 @@ func (c *productCommander) recycle(ctx context.Context, slot uint32) (uint32, er
 	// G020: both records are FREE, so the image set is RETIRING: exact
 	// deletes and reclaim. A failure keeps it charged (health: Degraded)
 	// and the slot's next first publication retries the discard.
-	_ = c.image.discard(ctx, slot)
+	_ = c.image.teardownSlot(ctx, slot)
 	return code, nil
 }
 
