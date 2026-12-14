@@ -363,3 +363,103 @@ func waitSharedNamespaceChange(t *testing.T, pid int, ns string) {
 func TestSharedNodeCanaryCommandAttached(t *testing.T) {
 	_ = sharedM4StartWith(t, func(c *SharedNodeConfig) { c.CanaryCommand = []string{"/bin/true"} })
 }
+
+// TestSharedNodeClassChangeEntryTokenAttached (#83 round 7): the commit
+// token closes the window between the deciding census reply and the
+// publish. A misread host setns has exactly the effect of an untracked
+// setns into the route's own mount namespace: the barrier moves the taint
+// sequence, sticky stays 0. Outside the window, an entry that runs
+// setns_once with the init's nsfs moves the sequence further than the same
+// entry with "-" (no setns; its birth, exec and exit move it too), sticky
+// 0. Run between the census reply and the publish (injected through the
+// miss reader, which census() calls after the reply), the setns entry
+// makes the kernel commit refuse on the token: Kernel tainted, last-good
+// Audit kept. Any untracked task in that window moves the sequence; this
+// test pins that the setns does, whatever the target judged.
+func TestSharedNodeClassChangeEntryTokenAttached(t *testing.T) {
+	once := buildSharedHelper(t, "setns_once")
+	e := sharedClassChangeStart(t)
+	cgroup := e.cgroup("token")
+	init := startSharedPipeInit(t, cgroup, "ig15-g019-m4-token-init")
+	s := e.bind(init)
+	if _, err := s.Publish(e.ctx, sharedClassChangePolicy("token", fullpolicy.Audit)); err != nil {
+		t.Fatalf("publish Audit (adoption): %v", err)
+	}
+	slot := s.Inspect().RouteSlot
+	sharedM4RequireAdopted(t, e.gc, slot)
+	setns, control := `exec `+once+` /proc/$INIT/ns/mnt`, `exec `+once+` -`
+	run := func(script string) {
+		entry, in, out := startSharedEntry(t, cgroup, init, script, false)
+		_ = in.Close()
+		if err := entry.Wait(); err != nil {
+			t.Errorf("entry %q: %v (output %q)", script, err, out())
+		}
+	}
+	census := func(step string) SharedClassChangeCensus {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			el, err := s.ClassChangeEligibility(e.ctx)
+			if err == nil && el.Eligible {
+				return el.Census
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: eligibility %+v %v", step, el, err)
+			}
+		}
+	}
+	// The premise, outside the window: the setns entry moves the
+	// sequence by more than the control entry, sticky 0.
+	c0 := census("start")
+	run(control)
+	c1 := census("after the control entry")
+	run(setns)
+	c2 := census("after the setns entry")
+	if c2.TaintSequence-c1.TaintSequence <= c1.TaintSequence-c0.TaintSequence || c2.Sticky != 0 {
+		t.Fatalf("premise: sequence %d -> %d (control) -> %d (setns), sticky %d; want the setns to move it further, sticky 0", c0.TaintSequence, c1.TaintSequence, c2.TaintSequence, c2.Sticky)
+	}
+
+	publisher, err := e.node.livePublisher(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, _ := publisher.(*sharedLiveProductPublisher)
+	var cmd *productCommander
+	if live != nil {
+		cmd, _ = live.cmd.(*productCommander)
+	}
+	if cmd == nil || cmd.k3Misses == nil {
+		t.Fatalf("live publisher %T has no setns stash recursion reader", publisher)
+	}
+	real := cmd.k3Misses
+	defer func() { cmd.k3Misses = real }()
+	// revise runs two censuses for Audit -> Strict: the pre-check, then
+	// the deciding one right before the publish. Inject after the second.
+	inject := func(script string) {
+		calls := 0
+		cmd.k3Misses = func() (uint64, error) {
+			misses, err := real()
+			if calls++; calls == 2 {
+				run(script)
+			}
+			return misses, err
+		}
+	}
+
+	last := mustRoute(t, e.pub, slot)
+	inject(setns)
+	_, err = s.Publish(e.ctx, sharedClassChangePolicy("token", fullpolicy.Enforce))
+	var tainted *SharedClassChangeTaintedError
+	if !errors.As(err, &tainted) || !tainted.Kernel || tainted.Census.Sticky != 0 {
+		t.Fatalf("Audit -> Strict with an own-namespace setns after the census: %v, want the kernel's token refusal", err)
+	}
+	if have := mustRoute(t, e.pub, slot); have != last {
+		t.Fatalf("route after the token refusal %+v, last-good %+v", have, last)
+	}
+	cmd.k3Misses = real
+	census("after the refusal")
+	state, err := s.Publish(e.ctx, sharedClassChangePolicy("token", fullpolicy.Enforce))
+	if err != nil || state.Class != sharedClassStrict {
+		t.Fatalf("Audit -> Strict with nothing in the window: %+v %v", state, err)
+	}
+	t.Logf("TOKEN sequence %d -> %d (control) -> %d (setns); setns in the window: kernel refused (token), last-good kept; then committed", c0.TaintSequence, c1.TaintSequence, c2.TaintSequence)
+}

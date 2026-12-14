@@ -1398,9 +1398,14 @@ User-approved G025 capacity thresholds:
         (history unknown, switch refused). The counts only grow, so this
         lasts until the node restarts. A skip precedes the capable check it
         misleads, so a census that reads 0 after its reply saw no misread
-        up to that reply; a misread between the deciding census reply and
-        the publish command (two skips and a host setns inside that window)
-        is not detected;
+        up to that reply. A misread after the reply is caught by the commit
+        token: a misread setns is judged as an untracked setns into the
+        route's own mount namespace, which moves the taint sequence under
+        the route lock (`se_k3_untracked_locked`, one step per judged
+        capable check), and the Audit → Strict commit compares the full
+        sequence with the census's token under the same lock, in the
+        critical section that commits (`se_k3_tainted_locked`). So no
+        window is left (`TestSharedNodeClassChangeEntryTokenAttached`);
       - a storage helper can still fail (the task-storage busy lock). Every
         failure of either program bumps `real_owner_mntns_faults`, and a
         stash is read only under the fault count it was written under, so
