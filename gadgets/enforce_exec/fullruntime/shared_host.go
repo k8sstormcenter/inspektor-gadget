@@ -207,8 +207,9 @@ type sharedLiveCandidate struct {
 // bprm_check_security 1, bprm_committed_creds 1, the 7 root barrier
 // programs (gadgets/common/root_barrier.h; its task_alloc body runs inline in
 // the task_alloc source program) and the 2 programs of the executable-mapping
-// gate (full/shared_exec_map.h): mmap_file 1, file_mprotect 1. No
-// fentry/fexit program is attached.
+// gate (full/shared_exec_map.h): mmap_file 1, file_mprotect 1; and, product
+// objects, the fentry and fexit of mntns_install (the setns target stash the
+// root barrier reads, K3; nativeattach.Rank orders them before the barrier).
 // Every other program of the image must be disabled by its packaged
 // metadata.
 var sharedCandidateAttachSet = map[string]string{
@@ -230,6 +231,9 @@ var sharedCandidateAttachSet = map[string]string{
 	// The executable-mapping gate (full/shared_exec_map.h).
 	sharedExecMapMmap:     "bpf_lsm_mmap_file",
 	sharedExecMapMprotect: "bpf_lsm_file_mprotect",
+	// The root barrier's setns target (README, "Root barrier").
+	"real_owner_mntns_enter": "mntns_install",
+	"real_owner_mntns_exit":  "mntns_install",
 }
 
 // sharedCandidateProbeSet is the pinned non-trampoline part of the steady

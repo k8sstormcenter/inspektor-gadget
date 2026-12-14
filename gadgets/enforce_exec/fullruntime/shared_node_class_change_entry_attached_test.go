@@ -7,6 +7,7 @@ package fullruntime
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -76,6 +77,32 @@ func startSharedEntry(t *testing.T, cgroup string, init *sharedPipeInit, script 
 	}
 }
 
+// buildSharedHelper compiles testdata/<name>.c with the host's cc.
+func buildSharedHelper(t *testing.T, name string) string {
+	t.Helper()
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := filepath.Join(t.TempDir(), name)
+	if out, err := exec.CommandContext(t.Context(), cc, "-O2", "-Wall", "-Werror", "-o", helper, "testdata/"+name+".c").CombinedOutput(); err != nil {
+		t.Fatalf("compile %s: %v\n%s", name, err, out)
+	}
+	return helper
+}
+
+// startSharedOutside starts argv outside every route cgroup (another
+// container's process) and returns its pid.
+func startSharedOutside(t *testing.T, argv ...string) int {
+	t.Helper()
+	cmd := exec.Command(argv[0], argv[1:]...)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	return cmd.Process.Pid
+}
+
 // TestSharedNodeClassChangeEntryAttached: an Audit route's exec entry
 // forks (an untracked parent: unevaluated births) and joins the
 // container's mount namespace (setns CLONE_NEWNS into the init's, which the
@@ -85,6 +112,19 @@ func startSharedEntry(t *testing.T, cgroup string, init *sharedPipeInit, script 
 // it exits the route is eligible and the switch commits. On an object
 // without the untracked rule sticky is nonzero at the first census.
 func TestSharedNodeClassChangeEntryAttached(t *testing.T) {
+	pidfd := buildSharedHelper(t, "setns_pidfd")
+	const shell = `/bin/sh -c '/bin/sleep 600 & echo up; read x; kill $!; wait'`
+	for _, c := range []struct{ name, join string }{
+		// runc's nsexec: the nsfs file of the init's namespace.
+		{"nsfs", `nsenter --mount=/proc/$INIT/ns/mnt `},
+		// util-linux >= 2.40 nsenter --target: setns(pidfd, CLONE_NEWNS).
+		{"pidfd", pidfd + ` "$INIT" `},
+	} {
+		t.Run(c.name, func(t *testing.T) { sharedEntryAttached(t, c.join+shell) })
+	}
+}
+
+func sharedEntryAttached(t *testing.T, script string) {
 	e := sharedClassChangeStart(t)
 	cgroup := e.cgroup("entry")
 	init := startSharedPipeInit(t, cgroup, "ig15-g019-m4-entry-init")
@@ -99,7 +139,7 @@ func TestSharedNodeClassChangeEntryAttached(t *testing.T) {
 		t.Fatalf("eligibility before the entry: %+v %v", before, err)
 	}
 
-	entry, in, out := startSharedEntry(t, cgroup, init, `nsenter --target "$INIT" --mount /bin/sh -c '/bin/sleep 600 & echo up; read x; kill $!; wait'`, false)
+	entry, in, out := startSharedEntry(t, cgroup, init, script, false)
 	var eligibility SharedClassChangeEligibility
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		eligibility, err = s.ClassChangeEligibility(e.ctx)
@@ -110,7 +150,7 @@ func TestSharedNodeClassChangeEntryAttached(t *testing.T) {
 			break
 		}
 	}
-	// sh execs nsenter, which execs sh (ENTRY execs); that sh forks
+	// sh execs the joiner, which execs sh (ENTRY execs); that sh forks
 	// sleep: 2 untracked tasks.
 	if eligibility.Eligible || eligibility.Census.Untracked < 2 || eligibility.Census.Sticky != 0 {
 		t.Fatalf("eligibility with the entry alive (want >= 2 untracked: sh, sleep; sticky 0): %+v", eligibility)
@@ -158,8 +198,9 @@ func TestSharedNodeClassChangeEntryAttached(t *testing.T) {
 // ineligible:
 //   - an exec entry's mount, unshare(CLONE_NEWNS) and chroot (root barrier
 //     operations other than setns);
-//   - an exec entry's setns into the host mount namespace (not the
-//     container's: it could hand a host fd to a tracked task);
+//   - an exec entry's setns into the host mount namespace or another
+//     container's (not the route's: it could hand a foreign fd to a
+//     tracked task), and into a user namespace;
 //   - a tracked task's setns into its own mount namespace;
 //   - a tracked task's unevaluated birth (a fork past the route's TASK
 //     quota: the target constructs no TASK).
@@ -188,6 +229,16 @@ func TestSharedNodeClassChangeEntryStickyAttached(t *testing.T) {
 		{"entry-unshare", entry(`unshare -m /bin/true`)},
 		{"entry-chroot", entry(`chroot / /bin/true`)},
 		{"entry-setns-host", entry(`nsenter --mount=/proc/1/ns/mnt /bin/true`)},
+		{"entry-setns-other", func(t *testing.T, cgroup string, init *sharedPipeInit) {
+			other := startSharedOutside(t, "unshare", "-m", "--propagation", "private", "/bin/sleep", "600")
+			waitSharedNamespaceChange(t, other, "mnt")
+			entry(fmt.Sprintf(`nsenter --mount=/proc/%d/ns/mnt /bin/true`, other))(t, cgroup, init)
+		}},
+		{"entry-setns-userns", func(t *testing.T, cgroup string, init *sharedPipeInit) {
+			other := startSharedOutside(t, "unshare", "-U", "--map-root-user", "/bin/sleep", "600")
+			waitSharedNamespaceChange(t, other, "user")
+			entry(fmt.Sprintf(`nsenter --user=/proc/%d/ns/user /bin/true`, other))(t, cgroup, init)
+		}},
 		{"tracked-setns", tracked(`nsenter --mount=/proc/self/ns/mnt /bin/true`)},
 		// bash: dash exits on a refused fork. 1024 sleeps exceed the TASK
 		// quota of every profile; the ones past it are unevaluated.
@@ -226,5 +277,79 @@ func TestSharedNodeClassChangeEntryStickyAttached(t *testing.T) {
 			procs, _ := os.ReadFile(filepath.Join(cgroup, "cgroup.procs"))
 			t.Logf("STICKY %s census %+v procs %q", c.name, eligibility.Census, strconv.Quote(strings.TrimSpace(string(procs))))
 		})
+	}
+}
+
+// TestSharedNodeClassChangeEntrySetnsRaceAttached: the fd-table race of an
+// untracked setns (testdata/setns_race.c). An exec entry calls
+// setns(5, CLONE_NEWNS) with the host mount namespace at fd 5 while a
+// sibling sharing its fd table swaps fd 5 to the container's namespace and
+// unshares the table. Every round that joined the host namespace must
+// leave sticky history: two bumps, one per capability check of
+// mntns_install. A judge that read the fd table at the capability check
+// could count some of them as the container's own setns. The sticky delta
+// is taken against a 0-round run of the same helper (its own exec).
+// IG_SETNS_RACE_ROUNDS overrides the 20000 rounds.
+func TestSharedNodeClassChangeEntrySetnsRaceAttached(t *testing.T) {
+	helper := buildSharedHelper(t, "setns_race")
+	rounds := "20000"
+	if r := os.Getenv("IG_SETNS_RACE_ROUNDS"); r != "" {
+		rounds = r
+	}
+	e := sharedClassChangeStart(t)
+	cgroup := e.cgroup("setns-race")
+	init := startSharedPipeInit(t, cgroup, "ig15-g019-m4-setns-race-init")
+	s := e.bind(init)
+	if _, err := s.Publish(e.ctx, sharedClassChangePolicy("setns-race", fullpolicy.Audit)); err != nil {
+		t.Fatalf("publish Audit (adoption): %v", err)
+	}
+	sharedM4RequireAdopted(t, e.gc, s.Inspect().RouteSlot)
+	run := func(n string) (uint64, string) {
+		t.Helper()
+		before, err := s.ClassChangeEligibility(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd, _, out := startSharedEntry(t, cgroup, init, `echo $$ > "$CG/cgroup.procs" && exec `+helper+` /proc/1/ns/mnt /proc/$INIT/ns/mnt `+n, true)
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("setns_race %s: %v (output %q)", n, err, out())
+		}
+		after, err := s.ClassChangeEligibility(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return after.Census.Sticky - before.Census.Sticky, strings.TrimSpace(out())
+	}
+	base, out := run("0")
+	if out != "rounds=0 host=0" {
+		t.Fatalf("0 rounds: %q", out)
+	}
+	delta, out := run(rounds)
+	var n, host uint64
+	if _, err := fmt.Sscanf(out, "rounds=%d host=%d", &n, &host); err != nil || host == 0 {
+		t.Fatalf("setns_race output %q (no round joined the host namespace): %v", out, err)
+	}
+	judged := (delta - base) / 2
+	t.Logf("SETNS RACE %s: sticky delta %d (exec baseline %d), host-namespace rounds judged sticky %d, missed %d", out, delta, base, judged, int64(host)-int64(judged))
+	if delta-base != 2*host {
+		t.Fatalf("%d of %d rounds that joined the host namespace left no sticky history (sticky delta %d, baseline %d)", int64(host)-int64(judged), host, delta, base)
+	}
+}
+
+// waitSharedNamespaceChange waits until pid's ns (mnt, user) differs from
+// this process's: unshare has run.
+func waitSharedNamespaceChange(t *testing.T, pid int, ns string) {
+	t.Helper()
+	self, err := os.Readlink("/proc/self/ns/" + ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if have, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/%s", pid, ns)); err == nil && have != self {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pid %d never left this %s namespace", pid, ns)
+		}
 	}
 }

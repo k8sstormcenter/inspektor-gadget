@@ -150,7 +150,7 @@ var (
 		"opaque_real_owner_child_final_free_candidate": "bpf_lsm_task_free",
 		"opaque_real_owner_child_source_candidate":     "bpf_lsm_task_alloc",
 		"real_owner_capsule_free":                      "bpf_lsm_task_free",
-		// D1 (LSM-only prototype): no fentry/fexit link.
+		// D1 (LSM-only prototype): the exec capsule takes no fentry/fexit link.
 		"real_owner_capsule_begin":               "bpf_lsm_bprm_creds_for_exec",
 		"opaque_real_owner_reader_success_probe": "bpf_lsm_bprm_committed_creds",
 		"opaque_real_owner_reader_begin_probe":   "bpf_lsm_bprm_check_security",
@@ -165,6 +165,9 @@ var (
 		// The executable-mapping gate (product objects).
 		"em_mmap_file":     "bpf_lsm_mmap_file",
 		"em_file_mprotect": "bpf_lsm_file_mprotect",
+		// The root barrier's setns target stash (product objects).
+		"real_owner_mntns_enter": "mntns_install",
+		"real_owner_mntns_exit":  "mntns_install",
 	}
 	candidateAttachPerHook = map[string]int{
 		"bpf_lsm_task_free": 2, "bpf_lsm_task_alloc": 1,
@@ -173,6 +176,7 @@ var (
 		"bpf_lsm_path_chroot":          1, "bpf_lsm_sb_pivotroot": 1, "bpf_lsm_userns_create": 1,
 		"bpf_lsm_capable": 1, "bpf_lsm_sb_mount": 1, "bpf_lsm_move_mount": 1,
 		"bpf_lsm_sb_umount": 1, "bpf_lsm_mmap_file": 1, "bpf_lsm_file_mprotect": 1,
+		"mntns_install": 2,
 	}
 )
 

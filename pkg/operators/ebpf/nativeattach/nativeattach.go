@@ -97,7 +97,11 @@ func TrampolineTarget(p *ebpf.ProgramSpec) string {
 // and outlive it); then the credit-at-exit sched_process_exit tp_btf, whose
 // settlement task_free consumes (G019 design section 1), so exit credit never
 // runs without task_free; then task_alloc, so no allocation is recorded
-// without its release. Movement, cgroup and other observer hooks come next.
+// without its release. Then the mntns_install fexit and fentry (the setns
+// target stash the root barrier's capable hook reads: fexit first, so every
+// call that ran the fentry runs the fexit, and both before every root
+// barrier hook, so every setns it judges ran the fentry). Movement, cgroup
+// and other observer hooks come next.
 // Decision hooks come last, outermost first: the bprm_execve fexit terminal
 // before its fentry, then creds_for_exec, then bprm_check_security, so a
 // decision never runs without its exit path.
@@ -105,6 +109,8 @@ const (
 	rankTaskFree = iota
 	rankTaskExit
 	rankTaskAlloc
+	rankNsInstallExit
+	rankNsInstallEntry
 	rankMovement
 	rankExecExit
 	rankExecEntry
@@ -140,6 +146,11 @@ func Rank(p *ebpf.ProgramSpec) int {
 			return rankExecExit
 		}
 		return rankExecEntry
+	case "mntns_install":
+		if p.AttachType == ebpf.AttachTraceFExit {
+			return rankNsInstallExit
+		}
+		return rankNsInstallEntry
 	case "bpf_lsm_bprm_committed_creds":
 		// D1: the success terminal is an exit path of the exec frame too.
 		return rankExecExit

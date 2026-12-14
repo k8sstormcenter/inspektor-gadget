@@ -677,7 +677,8 @@ with type 0), `mount`, `move_mount`, `umount` and the new mount API.
   per exact cgroup, like the exec verdict
   ([Scope, runtime helpers and operator consent](#scope-runtime-helpers-and-operator-consent)).
 - **Programs.** Seven `rb_*` programs are in the pinned attach set
-  (`sharedCandidateAttachSet`, 15 trampoline links in all). The barrier's
+  (`sharedCandidateAttachSet`, 17 trampoline links in all, with the
+  `mntns_install` fentry and fexit of the K3 setns target). The barrier's
   `task_alloc` body runs inline in `opaque_real_owner_child_source_candidate`,
   right after the previous verdict check and before the birth claim: a
   denied clone takes no birth claim, TASK or WORK (only the D1 witness mark,
@@ -689,7 +690,10 @@ with type 0), `mount`, `move_mount`, `umount` and the new mount API.
   then a self-test that sees real operations denied. A failure is NotReady
   (`ErrSharedNodeNotReady`): the node does not start. The attach canary does
   not wait for the seven `rb_*` programs (their hooks do not fire during a
-  fork, exec and exit); the self-test proves each of them ran. After start,
+  fork, exec and exit); the self-test proves each of them ran. The canary
+  child joins its own mount namespace once, so the `mntns_install` fentry
+  and fexit run and are waited for (the kernel refuses that setns inside
+  `mntns_install`: the child's threads share its fs). After start,
   each `rb_*` link is an attach receipt, checked on every `Ready`, and the
   ftrace and livepatch re-read at every `Ready` covers the barrier too.
   The start check adds preconditions to a product node: the agent needs
@@ -1348,11 +1352,22 @@ User-approved G025 capacity thresholds:
       or file it could not reach before, so nothing it hands on (an fd
       passed to a tracked task) outlives it. The container's namespace is
       the first publication's `init_mntns` (which the adoption verifies),
-      stamped in the K3 cell (`mntns`). The setns target is the nsfs file
-      at the syscall's fd, read only while the fd table is shared with no
-      other task (so it is the file setns holds; `real_owner_setns_target`).
-      A setns into any other namespace (the host's, another container's), a
-      pidfd, or a target that cannot be proven stays sticky. The switch
+      stamped in the K3 cell (`mntns`). The setns target is the namespace
+      `mntns_install` receives, so the one setns installs, whether named by
+      an nsfs fd (runc) or a pidfd (`nsenter --target` from util-linux
+      2.40): its fentry (`real_owner_mntns_enter`) stashes the inum in the
+      task's own storage with a budget of its 2 `CAP_SYS_ADMIN` checks, and
+      its fexit (`real_owner_mntns_exit`) clears it
+      (`real_owner_setns_target` reads it). The fd table is never read:
+      another task sharing it can change the fd after setns took its file.
+      The stash cannot serve another call: `nativeattach.Rank` attaches the
+      fexit before the fentry and both before the barrier, and detaches in
+      reverse; a call runs the trampoline image it entered with, so every
+      call that ran the fentry runs the fexit, and every setns the barrier
+      judges ran the fentry. A setns into any other namespace (the host's,
+      another container's), into a user namespace, any check outside
+      `mntns_install` or past its budget, or a failed storage helper stays
+      sticky. The switch
       is refused while such a task lives and allowed after the last one
       exits. Every other root barrier operation (mount, unshare, a
       namespace clone, chroot, pivot_root, a new user namespace) and every
@@ -2001,7 +2016,8 @@ link).
   validator (and only those; ordinary gadgets are unchanged) is attached by
   `pkg/operators/ebpf/nativeattach`: in a fixed order (`nativeattach.Rank`:
   task_free first (the release and the exec capsule's death retire), then the
-  `sched_process_exit` tp_btf, task_alloc, movement/cgroup/other hooks, then
+  `sched_process_exit` tp_btf, task_alloc, the `mntns_install` fexit then
+  fentry (the K3 setns target, before the root barrier), movement/cgroup/other hooks, then
   decision hooks: bprm_execve fexit, fentry, creds_for_exec,
   bprm_check_security), all-or-nothing. Stop closes the links in exact
   reverse, so every "attached before" also holds as "detached after": the

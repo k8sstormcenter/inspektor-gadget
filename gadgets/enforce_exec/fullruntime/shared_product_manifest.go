@@ -77,6 +77,7 @@ var sharedProductManifestMaps = []string{
 	"opaque_real_verdict_counters",
 	"opaque_real_verdict_events",
 	"opaque_real_work_sync",
+	"real_owner_mntns_stashes",
 	"root_barrier_counters",
 	"root_barrier_faults",
 	"root_barrier_probe",
@@ -177,6 +178,8 @@ var sharedProductManifestPrograms = []string{
 	"real_owner_capsule_begin",
 	"real_owner_capsule_free",
 	"real_owner_capsule_terminal",
+	"real_owner_mntns_enter",
+	"real_owner_mntns_exit",
 	"se_command",
 	"se_publication_arm",
 }

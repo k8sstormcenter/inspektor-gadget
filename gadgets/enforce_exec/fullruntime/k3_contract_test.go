@@ -159,8 +159,14 @@ func TestK3ExitTable(t *testing.T) {
 	rootBarrier := []pin{
 		{verdict, "int untracked = setns && !bpf_map_lookup_elem(&se_opaque_keys, &key);\n\t__u32 target = untracked ? REAL_OWNER_SETNS_TARGET() : 0;\n\tint coverage = 0;\n\tbpf_spin_lock(&a->lock);", 1},
 		{verdict, "se_k3_untracked_locked(\n\t\t\tk3, untracked && se_k3_setns_own_locked(\n\t\t\t\t\t\t k3, a->incarnation, target));", 1},
-		{verdict, "if (fd < 0 || !files || BPF_CORE_READ(files, count.counter) != 1)\n\t\treturn 0;", 1},
-		{verdict, "if (BPF_CORE_READ(file, f_inode, i_sb, s_magic) != 0x6e736673)\n\t\treturn 0;", 1},
+		// The target is what mntns_install installs (fentry stash, 2
+		// checks' budget), cleared by its fexit; never the fd table.
+		{verdict, "SEC(\"fentry/mntns_install\")\nint BPF_PROG(real_owner_mntns_enter, struct nsset *nsset, struct ns_common *ns)\n{", 1},
+		{verdict, "\tif (v) {\n\t\tv->inum = BPF_CORE_READ(ns, inum);\n\t\tv->budget = 2;\n\t}", 1},
+		{verdict, "SEC(\"fexit/mntns_install\")\nint BPF_PROG(real_owner_mntns_exit, struct nsset *nsset, struct ns_common *ns,\n\t     int ret)\n{", 1},
+		{verdict, "\tif (v) {\n\t\tv->inum = 0;\n\t\tv->budget = 0;\n\t}", 1},
+		{verdict, "\tif (!v || !v->budget)\n\t\treturn 0;\n\tv->budget--;\n\treturn v->inum;", 1},
+		{verdict, "0x6e736673", 0}, {verdict, "count.counter", 0},
 		{verdict, "#define ROOT_BARRIER_COVERED(task) \\\n\treal_owner_root_barrier_coverage(op == ROOT_BARRIER_SETNS)", 1},
 		{barrier, "root_barrier_judge(void *ctx, enum root_barrier_op op, __u64 arg)\n{\n\t// A prefixed name: the predicate expands here, in this scope. 64 bits,\n\t// so that a wide value is a fault and not truncated to \"not covered\".\n\t__u64 root_barrier_coverage_value =\n\t\tROOT_BARRIER_COVERED(bpf_get_current_task_btf());", 1},
 		{barrier, "return root_barrier_judge(ctx, ROOT_BARRIER_SETNS,", 1},
