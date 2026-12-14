@@ -580,7 +580,7 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 	record := func() {
 		c.mu.Lock()
 		c.slots[slot] = &productSlot{scope: scope, uid: compiled.UID, rootRole: compiled.RootRole, object: object}
-		c.clearUnconfirmedLocked(slot) // a new route on the slot: no earlier report is its
+		c.clearSlotReportsLocked(slot) // a new route on the slot: no earlier report is its
 		c.mu.Unlock()
 	}
 	switch {
@@ -1021,6 +1021,16 @@ func (c *productCommander) clearUnconfirmedLocked(slot uint32) {
 	delete(c.unconfirmed, slot)
 }
 
+// clearSlotReportsLocked ends every revision report of the slot's route and
+// its starvation window (c.mu held), for a route that is gone (recycle) or
+// replaced (a first publication): they describe revisions of the earlier
+// route only.
+func (c *productCommander) clearSlotReportsLocked(slot uint32) {
+	c.clearUnconfirmedLocked(slot)
+	delete(c.revisionStatus, slot)
+	delete(c.starvedSince, slot)
+}
+
 // releaseStale releases the objects of retired records that are no longer
 // pinned; the rest stay held for a later attempt: on the record while it is
 // still the slot's, as orphans once a recycle detached it (review M2: a
@@ -1171,9 +1181,10 @@ func (c *productCommander) recycle(ctx context.Context, slot uint32) (uint32, er
 	c.mu.Lock()
 	record := c.slots[slot]
 	delete(c.slots, slot)
-	// The route is gone: its unconfirmed revision, if any, enforces nothing
-	// (also when an earlier withdraw resolved it and lost its reply).
-	c.clearUnconfirmedLocked(slot)
+	// The route is gone: none of its revision reports holds for the slot's
+	// next binding (also when an earlier withdraw resolved it and lost its
+	// reply, or when the pending revision stayed undecidable through it).
+	c.clearSlotReportsLocked(slot)
 	var stale []uint32
 	if record != nil {
 		record.stale = append(record.stale, record.object)

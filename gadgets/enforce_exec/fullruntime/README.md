@@ -1495,7 +1495,10 @@ User-approved G025 capacity thresholds:
     (`Inspect().Revision`, `Ready`; never NotReady), cleared by the next
     committed revision. A stage refused retryably (every spare object held
     by a RETIRING record) past the timeout is Degraded
-    `RevisionObjectStarved`. Stale objects drop their RETIRING record first.
+    `RevisionObjectStarved`. Both reports, and the starvation window, also
+    end when the slot is recycled or gets a new first publication: the
+    slot's next binding never inherits them. Stale objects drop their
+    RETIRING record first.
   - Residual (accepted, fail-safe): an exec blocked indefinitely between
     passes or inside exec (a fanotify permission event, a FUSE-backed file,
     a ptrace stop) keeps its claim, pin or reader on the RETIRING record,

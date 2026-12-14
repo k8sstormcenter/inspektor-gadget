@@ -720,3 +720,82 @@ func TestProductCommanderUnconfirmedEndsWithRecycle(t *testing.T) {
 		t.Fatalf("next binding inherited report %+v", st)
 	}
 }
+
+// TestProductCommanderRecycledSlotReportsEnd: a revision drain timeout,
+// then an unconfirmed revision whose pending object stays undecidable
+// through the withdraw. After the recycle, the slot's next binding (another
+// cgroup) inherits neither report (review: owner, slot reuse).
+func TestProductCommanderRecycledSlotReportsEnd(t *testing.T) {
+	ctx := t.Context()
+	policy, _ := sharedCompiledTestPolicy(t)
+	init := SharedInitIdentity{TGID: 1, StartTicks: 1, MountNS: 1}
+	f := newSharedCommanderFixture(t)
+	k := installSharedHonestKernel(f)
+	installSharedDrainClock(f.cmd)
+	check := func(code uint32, err error) {
+		t.Helper()
+		if err != nil || code != sharedProductOK {
+			t.Fatalf("code %d: %v", code, err)
+		}
+	}
+	check(f.cmd.publishFirst(ctx, 0, 100, policy, init))
+	k.set(func(k *sharedHonestKernel) { k.holders[0] = 2 })
+	check(f.cmd.revise(ctx, 0, 100, policy))
+	if _, err := f.cmd.revise(ctx, 0, 100, policy); !errors.Is(err, ErrSharedRevisionDraining) {
+		t.Fatalf("expected drain timeout, got %v", err)
+	}
+	k.set(func(k *sharedHonestKernel) { k.retiringHolders[0] = 0 })
+	publish := f.fakes["opaque_real_route_publish"]
+	publish.runErr = errors.New("lost reply")
+	var readErr error
+	f.cmd.routes = &sharedFailingMap{inner: f.routes, err: &readErr}
+	k.set(func(k *sharedHonestKernel) { k.beforePublish = func() { readErr = errors.New("unavailable") } })
+	if _, err := f.cmd.revise(ctx, 0, 100, policy); !errors.Is(err, errSharedPublishUnknown) {
+		t.Fatalf("expected unconfirmed revision, got %v", err)
+	}
+	readErr = nil
+	k.set(func(k *sharedHonestKernel) { k.beforePublish = nil })
+	publish.runErr = nil
+	// Keep resolution undecidable while allowing the publisher to read the route.
+	f.cmd.bindings = &sharedFakeBytesMap{}
+	check(f.cmd.withdraw(ctx, 0, 100))
+	check(f.cmd.recycle(ctx, 0))
+	check(f.cmd.publishFirst(ctx, 0, 101, policy, init))
+	if st, ok := f.cmd.revisionReport(0); ok {
+		t.Fatalf("new cgroup inherited %+v", st)
+	}
+	if reports := f.cmd.revisionReports(); len(reports) != 0 {
+		t.Fatalf("node still reports %+v", reports)
+	}
+}
+
+// TestProductCommanderRecycledSlotDrainReportEnds: a revision drain
+// timeout alone (no lost reply) ends with the slot's recycle too; the
+// slot's next binding never inherits it.
+func TestProductCommanderRecycledSlotDrainReportEnds(t *testing.T) {
+	ctx := t.Context()
+	policy, _ := sharedCompiledTestPolicy(t)
+	init := SharedInitIdentity{TGID: 1, StartTicks: 1, MountNS: 1}
+	f := newSharedCommanderFixture(t)
+	k := installSharedHonestKernel(f)
+	installSharedDrainClock(f.cmd)
+	check := func(code uint32, err error) {
+		t.Helper()
+		if err != nil || code != sharedProductOK {
+			t.Fatalf("code %d: %v", code, err)
+		}
+	}
+	check(f.cmd.publishFirst(ctx, 0, 100, policy, init))
+	k.set(func(k *sharedHonestKernel) { k.holders[0] = 2 })
+	check(f.cmd.revise(ctx, 0, 100, policy))
+	if _, err := f.cmd.revise(ctx, 0, 100, policy); !errors.Is(err, ErrSharedRevisionDraining) {
+		t.Fatalf("expected drain timeout, got %v", err)
+	}
+	k.set(func(k *sharedHonestKernel) { k.retiringHolders[0] = 0 })
+	check(f.cmd.withdraw(ctx, 0, 100))
+	check(f.cmd.recycle(ctx, 0))
+	check(f.cmd.publishFirst(ctx, 0, 101, policy, init))
+	if st, ok := f.cmd.revisionReport(0); ok {
+		t.Fatalf("new cgroup inherited %+v", st)
+	}
+}
