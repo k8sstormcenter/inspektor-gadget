@@ -1786,8 +1786,9 @@ its own, bounded by a short timeout, so the caller's ended context never
 leaves it LOADING. A BEGIN the kernel refused leaves the object FREE, and
 nothing is held. The image index does the same for its BEGIN: the
 set is tracked by its scope from BEGIN on, so a BEGIN whose call failed
-after the kernel ran it is found and discarded at once, and never holds one
-of the slot's two descriptors. If the abort itself fails, the object is kept as an orphan and
+after the kernel ran it is found and discarded at once. If that discard
+fails too, the set stays tracked, the slot's next build discards it
+first, and health reports it (Degraded) until it is released. If the abort itself fails, the object is kept as an orphan and
 each later stage retries its release first: a LOADING orphan is aborted, a
 READY one retired and reclaimed. No policy object stays held for the
 node's life.

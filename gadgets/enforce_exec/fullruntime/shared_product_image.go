@@ -326,7 +326,12 @@ func (x *productImageIndex) begin(ctx context.Context, slot uint32, scope uint64
 	fail := func(err error) (uint64, error) {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTeardownTimeout)
 		defer cancel()
-		return 0, joinIfErr(err, x.discard(cleanup, slot))
+		if derr := x.discard(cleanup, slot); derr != nil {
+			// Still tracked: the slot's next build discards it first;
+			// health reports it (Degraded) until then.
+			return 0, joinIfErr(err, x.faulted(slot, s, fmt.Errorf("slot %d image set of a failed BEGIN not discarded: %w", slot, derr)))
+		}
+		return 0, err
 	}
 	code, err := x.command(ctx, sharedImageBegin, slot, s, uint32(len(keys)), nil)
 	if err == nil && code != sharedProductOK {

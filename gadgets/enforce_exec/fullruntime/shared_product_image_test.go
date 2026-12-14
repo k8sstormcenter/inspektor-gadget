@@ -801,3 +801,43 @@ func TestSharedProductImageBeginCancelled(t *testing.T) {
 		t.Fatalf("build after the cancelled ones: handle %d %v", handle, err)
 	}
 }
+
+// TestSharedProductImageBeginDiscardFails: when the discard of a failed
+// BEGIN's set fails as well, the set stays tracked and health reports it
+// until the slot's next build discards it.
+func TestSharedProductImageBeginDiscardFails(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 3)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	refuseAbort := true
+	f.fakes[sharedImageCommand].respond = func(r []byte) uint32 {
+		switch binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) {
+		case sharedImageBegin:
+			defer cancel()
+		case sharedImageAbort:
+			if refuseAbort {
+				return sharedProductRetry
+			}
+		}
+		return f.kernel.command(r)
+	}
+	if _, _, err := f.cmd.image.build(ctx, 0, 10, sharedImageTestInit); !errors.Is(err, context.Canceled) {
+		t.Fatalf("build cancelled during BEGIN: %v, want context.Canceled", err)
+	}
+	if err := f.cmd.image.health(); err == nil {
+		t.Fatal("undiscarded set of a failed BEGIN not reported by health")
+	}
+	f.cmd.image.mu.Lock()
+	tracked := f.cmd.image.slots[0]
+	f.cmd.image.mu.Unlock()
+	if tracked == nil || tracked.handle == 0 {
+		t.Fatalf("undiscarded set not tracked: %+v", tracked)
+	}
+	refuseAbort = false
+	if handle, _, err := f.cmd.image.build(t.Context(), 0, 20, sharedImageTestInit); err != nil || handle == 0 || handle == tracked.handle {
+		t.Fatalf("next build: handle %d %v, want a new set", handle, err)
+	}
+	if err := f.cmd.image.health(); err != nil {
+		t.Fatalf("health after the retry: %v", err)
+	}
+}
