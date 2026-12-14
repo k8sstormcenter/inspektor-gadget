@@ -901,7 +901,10 @@ func (m *overlapBindings) LookupBytes(k interface{}) ([]byte, error) {
 // TestSharedProductImageDiscardOverlapsBeginReadBack: a recycle discard
 // that reads the BUILDING descriptor while begin reads it back. Both take
 // the handle; run with -race, an unsynchronized handle read is reported.
-// The set ends discarded, untracked and not faulted.
+// Either may then run first, and either may fail (the discard's ABORT
+// refuses the build's SEAL; RECLAIM is refused while the build's keys
+// remain). Whatever the order, one more discard leaves the slot free,
+// untracked and not faulted.
 func TestSharedProductImageDiscardOverlapsBeginReadBack(t *testing.T) {
 	f := newSharedImageIndexFixture(t, 3)
 	x := f.cmd.image
@@ -917,11 +920,12 @@ func TestSharedProductImageDiscardOverlapsBeginReadBack(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("BEGIN was never read back")
 	}
+	// Each may fail (a refused SEAL or RECLAIM, by the schedule): only
+	// the end state is asserted.
+	_ = x.discard(t.Context(), 0)
+	<-built
 	if err := x.discard(t.Context(), 0); err != nil {
-		t.Errorf("concurrent discard: %v", err)
-	}
-	if err := <-built; err == nil {
-		t.Fatal("build of a set discarded during its read-back sealed it")
+		t.Fatalf("final discard: %v", err)
 	}
 	f.kernel.mu.Lock()
 	descriptors := f.kernel.state[0].Descriptors
