@@ -201,7 +201,8 @@ func (c *productCommander) reportRevision(st SharedRevisionStatus) {
 }
 
 // clearRevision ends a slot's starvation window and, when the slot's
-// revision committed (committed), its Degraded report.
+// revision committed (committed), its Degraded report; never the
+// PublishUnconfirmed one (c.unconfirmed, clearUnconfirmedLocked).
 func (c *productCommander) clearRevision(slot uint32, committed bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -211,10 +212,14 @@ func (c *productCommander) clearRevision(slot uint32, committed bool) {
 	}
 }
 
-// revisionReport returns the slot's Degraded revision report, if any.
+// revisionReport returns the slot's Degraded revision report, if any; an
+// unconfirmed revision (PublishUnconfirmed) first.
 func (c *productCommander) revisionReport(slot uint32) (SharedRevisionStatus, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.unconfirmed[slot] {
+		return SharedRevisionStatus{Reason: PublishUnconfirmed, Slot: slot}, true
+	}
 	st := c.revisionStatus[slot]
 	if st == nil {
 		return SharedRevisionStatus{}, false
@@ -226,9 +231,12 @@ func (c *productCommander) revisionReport(slot uint32) (SharedRevisionStatus, bo
 func (c *productCommander) revisionReports() []SharedRevisionStatus {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]SharedRevisionStatus, 0, len(c.revisionStatus))
+	out := make([]SharedRevisionStatus, 0, len(c.revisionStatus)+len(c.unconfirmed))
 	for _, st := range c.revisionStatus {
 		out = append(out, *st)
+	}
+	for slot := range c.unconfirmed {
+		out = append(out, SharedRevisionStatus{Reason: PublishUnconfirmed, Slot: slot})
 	}
 	return out
 }
@@ -267,6 +275,10 @@ func (n *NodeEnforcer) revisionDegraded() error {
 	}
 	var result error
 	for _, st := range r.revisionReports() {
+		if st.Reason == PublishUnconfirmed {
+			result = errors.Join(result, fmt.Errorf("degraded: slot %d revision %s (outcome unknown: the route holds the old or the new policy)", st.Slot, st.Reason))
+			continue
+		}
 		result = errors.Join(result, fmt.Errorf("degraded: slot %d revision %s (retiring generation %d: early claims %d, source pins %d, readers %d)",
 			st.Slot, st.Reason, st.Generation, st.EarlyClaims, st.SourcePins, st.Readers))
 	}

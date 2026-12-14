@@ -73,7 +73,11 @@ const AdoptionStuck = "AdoptionStuck"
 
 // PublishUnconfirmed is the Degraded report of a first publication whose
 // outcome could not be confirmed (review M2): the slot is latched, its route
-// never withdrawn or reused before node teardown.
+// never withdrawn or reused before node teardown. A revision whose outcome
+// stays undecidable is reported under the same reason as the slot's
+// revision report (SharedRevisionStatus) and counted in the same counter;
+// its route stays withdrawable, and the report ends once the route is
+// withdrawn or the slot recycled.
 const PublishUnconfirmed = "PublishUnconfirmed"
 
 // MigratedAfterRelease is the Degraded report of a refused Strict adoption
@@ -222,6 +226,12 @@ type productRoutePublisher struct {
 // errCgroupGone: the slot's cgroup no longer exists (it is therefore empty).
 var errCgroupGone = errors.New("cgroup gone")
 
+// sharedVerifiedRouter is implemented by a commander that keeps the route
+// a revision's read-back verified (productCommander).
+type sharedVerifiedRouter interface {
+	verifiedRoute(slot uint32) (SharedRouteState, bool)
+}
+
 func newProductRoutePublisher(cmd sharedProductCommander, threads func(uint32) ([]uint32, error)) *productRoutePublisher {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &productRoutePublisher{
@@ -243,6 +253,15 @@ func newProductRoutePublisher(cmd sharedProductCommander, threads func(uint32) (
 func (p *productRoutePublisher) Publish(ctx context.Context, slot uint32, cgroup uint64, policy SharedBindingPolicy, first bool, init SharedInitIdentity) (SharedRouteState, error) {
 	if !first {
 		code, err := p.cmd.revise(ctx, slot, cgroup, policy)
+		if errors.Is(err, errSharedPublishUnknown) {
+			// Counted as for a first publication; the slot's Degraded
+			// report is the commander's revision report (PublishUnconfirmed),
+			// which leaves the route withdrawable and recyclable.
+			p.mu.Lock()
+			p.counts[PublishUnconfirmed]++
+			p.mu.Unlock()
+			return SharedRouteState{}, fmt.Errorf("revise: slot %d: %w", slot, err)
+		}
 		if err == nil && code == sharedProductRefused {
 			// G019 limit (review L-6, pkgB m1fix): a revision keeps the
 			// binding's policy UID, execution class and root role, and its
@@ -256,6 +275,13 @@ func (p *productRoutePublisher) Publish(ctx context.Context, slot uint32, cgroup
 		}
 		if err := sharedProductCodeError("revise", code, err); err != nil {
 			return SharedRouteState{}, err
+		}
+		// A lost reply the read-back proved committed: the verified route,
+		// not a second read that could fail after the commit was recorded.
+		if v, ok := p.cmd.(sharedVerifiedRouter); ok {
+			if route, ok := v.verifiedRoute(slot); ok {
+				return route, nil
+			}
 		}
 		return p.cmd.route(slot)
 	}

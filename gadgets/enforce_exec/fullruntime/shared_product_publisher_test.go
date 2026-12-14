@@ -33,6 +33,7 @@ type sharedFakeCommander struct {
 	routeAdopting            bool
 	verifyExited             bool
 	publishErr               error
+	reviseErr                error
 }
 
 func (f *sharedFakeCommander) record(call string) {
@@ -54,7 +55,7 @@ func (f *sharedFakeCommander) publishFirst(_ context.Context, _ uint32, _ uint64
 
 func (f *sharedFakeCommander) revise(context.Context, uint32, uint64, SharedBindingPolicy) (uint32, error) {
 	f.record("revise")
-	return f.reviseCode, nil
+	return f.reviseCode, f.reviseErr
 }
 
 func (f *sharedFakeCommander) verify(context.Context, uint32, uint64, SharedInitIdentity) (uint32, bool, error) {

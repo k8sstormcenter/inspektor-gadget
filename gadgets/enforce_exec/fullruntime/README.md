@@ -1495,7 +1495,10 @@ User-approved G025 capacity thresholds:
     (`Inspect().Revision`, `Ready`; never NotReady), cleared by the next
     committed revision. A stage refused retryably (every spare object held
     by a RETIRING record) past the timeout is Degraded
-    `RevisionObjectStarved`. Stale objects drop their RETIRING record first.
+    `RevisionObjectStarved`. Both reports, and the starvation window, also
+    end when the slot is recycled or gets a new first publication: the
+    slot's next binding never inherits them. Stale objects drop their
+    RETIRING record first.
   - Residual (accepted, fail-safe): an exec blocked indefinitely between
     passes or inside exec (a fanotify permission event, a FUSE-backed file,
     a ptrace stop) keeps its claim, pin or reader on the RETIRING record,
@@ -1713,6 +1716,64 @@ node teardown (`PublishUnconfirmed`, Degraded). Its error
 scope the commander minted for the request. That scope is unconfirmed: a
 caller may use it only to tombstone the latched route's late events after
 unbinding, never to attribute an event. The binding still fails as before.
+
+A revision (an update of a published route) that ends in a lost reply or a
+failed undo (`-1`) is decided by reading the route back. The admin thread
+joins every accepted command, so nothing is still running at that point.
+Two cases need no read-back, for a first publication too. A reply the
+program returned stands even when the caller's context ended while it ran:
+the code decides, as for a reply in time. A publish that never reached the
+kernel (the admin thread did not accept it, or skipped it because the
+context had ended) is not committed: its staged object is released, and a
+revision's error wraps `ErrSharedRevisionNotCommitted`. Otherwise the
+read-back decides:
+
+- **Committed**: the route is ACTIVE with this node's scope and cgroup, at
+  generation expected+1, and the ACTIVE record's ticket names the staged
+  object and its generation. The commander records it exactly as a
+  confirmed revision and returns OK, and `Publish` returns the route the
+  read-back verified (no second read that could fail after the commit was
+  recorded). Without the binding map (only unit
+  fixtures; the live product always wires it), the generation alone
+  decides. That is enough because the kernel commits a revision only while
+  the binding's generation equals the request's `generation_expected`, the
+  account lock serializes the slot's revisions, and the scope is the one
+  this commander minted.
+- **Not committed**: the route is ACTIVE, same scope and cgroup, still at
+  the expected generation. The staged object is released, and the error
+  wraps `ErrSharedRevisionNotCommitted` with the cause. The last-good route
+  stays authoritative.
+- **Undecidable**: the read fails, or the route matches neither case. The
+  staged object is not released, because it may be live. The error is
+  `ErrSharedPublishUnknown`, with the slot, the cgroup, the scope, and the
+  route's class before the request and the requested class (`From`, `To`).
+  An update's unknown outcome comes only from this case. The caller latches
+  the binding terminally withdrawn, as for an unknown first publication: no
+  further `Publish`. The slot is reported Degraded through its revision
+  report (`PublishUnconfirmed`) and counted in the `PublishUnconfirmed`
+  counter, but unlike a first publication its route stays withdrawable and
+  recyclable. The report is kept apart from the slot's other revision
+  reports (`RevisionObjectStarved`, `RevisionDrainTimeout`), so they never
+  replace or clear it. It ends only when the route is withdrawn (the
+  withdraw command returned OK with nothing pending) or recycled. Resolving
+  the held object does not end it, because the binding still records the
+  route before the revision. A read-back is retried up to three times
+  before an outcome counts as undecidable, so one failed map read does not
+  latch the binding. The held object may be the live route's, so until the
+  slot is withdrawn it does not count as freeable: another slot's stage
+  that finds no free object is refused terminally, as when every object is
+  held by a live route. Once the slot is withdrawn, its recycle frees the
+  object next, and such a stage is refused retryably. The route keeps
+  whatever the kernel committed (the old or the new policy, so either
+  class) until it is withdrawn and recycled.
+  The held object is resolved by the slot's next withdraw (or revise),
+  which reads the route back again and records or releases it. The slot's
+  recycle releases it in every case: the kernel refuses to release an
+  object that is still pinned.
+
+Every other refusal of a revision (`RETRY`, `BUSY`, `TAINTED`, a drain
+timeout, a census refusal) is a reply with no error, so BPF undid it, and
+its staged object is released at once.
 
 Refused adoptions are reported in three places, until the slot is recycled:
 `SharedBindingStatus.Adoption`, `NodeEnforcer.AdoptionReport` (the slots and
