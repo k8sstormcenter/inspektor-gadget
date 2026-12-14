@@ -123,6 +123,36 @@ var sharedMntnsPrograms = map[string]bool{
 	"real_owner_mntns_exit":  true,
 }
 
+// sharedMntnsRecursionMisses sums the kernel recursion misses
+// (bpf_prog_info.recursion_misses) of the stash programs. A fentry or fexit
+// is a TRACING program: the trampoline skips it, with no fault in the stash,
+// when it is re-entered on the same CPU (a task preempted inside it under
+// preempt=full or voluntary). A skipped fexit can leave a stash that a
+// later setns with a skipped fentry reads, so the census counts any miss
+// as unknown history (ErrSharedClassChangeUnstamped). Misses only grow for
+// the programs' lifetime: the refusal lasts until the node restarts.
+func sharedMntnsRecursionMisses(programs []ebpf.ProgramID) func() (uint64, error) {
+	return func() (uint64, error) {
+		if len(programs) != len(sharedMntnsPrograms) {
+			return 0, fmt.Errorf("setns target stash: %d of %d attach receipts", len(programs), len(sharedMntnsPrograms))
+		}
+		var total uint64
+		for _, id := range programs {
+			p, err := ebpf.NewProgramFromID(id)
+			if err != nil {
+				return 0, fmt.Errorf("setns target stash: program %d: %w", id, err)
+			}
+			st, err := p.Stats()
+			p.Close()
+			if err != nil {
+				return 0, fmt.Errorf("setns target stash: recursion misses: %w", err)
+			}
+			total += st.RecursionMisses
+		}
+		return total, nil
+	}
+}
+
 // sharedMntnsProbe makes one setns into this process's own mount namespace
 // on a thread of its own that exits after it (locked, never unlocked). The
 // thread shares its fs with the other threads, so the kernel refuses the

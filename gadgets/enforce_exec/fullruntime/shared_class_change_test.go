@@ -706,3 +706,29 @@ func TestSharedClassChangeCensusDecode(t *testing.T) {
 		t.Fatal("short reply decoded")
 	}
 }
+
+// A recursion miss of the setns target stash (or misses that cannot be
+// read, or no reader) makes every census history unknown: no eligibility,
+// no Audit -> Strict, never the restart-required refusal. The census
+// itself is clean, so only the miss check refuses.
+func TestSharedClassChangeStashRecursionMissesUnknown(t *testing.T) {
+	for name, reader := range map[string]func() (uint64, error){
+		"miss":       func() (uint64, error) { return 1, nil },
+		"unreadable": func() (uint64, error) { return 0, errors.New("EPERM") },
+		"no reader":  nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSharedCommanderFixture(t)
+			k := installSharedClassChangeKernel(t, f, sharedClassAudit)
+			k.census = SharedClassChangeCensus{Stamped: true, TaintSequence: 9, Iterated: 4}
+			f.cmd.k3Misses = reader
+			_, err := f.cmd.classChangeEligibility(t.Context(), 0, 100)
+			_, perr := f.cmd.revise(t.Context(), 0, 100, sharedClassChangeTestPolicy(t, sharedClassStrict, 1, true))
+			for _, err := range []error{err, perr} {
+				if !errors.Is(err, ErrSharedClassChangeUnstamped) || errors.Is(err, ErrSharedClassChangeTainted) {
+					t.Fatalf("%s: %v, want ErrSharedClassChangeUnstamped only", name, err)
+				}
+			}
+		})
+	}
+}

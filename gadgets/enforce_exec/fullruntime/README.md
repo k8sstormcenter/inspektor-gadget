@@ -1383,8 +1383,23 @@ User-approved G025 capacity thresholds:
       the call that wrote it:
       - `nativeattach.Rank` attaches the fexit before the fentry and both
         before the barrier, and detaches in reverse; a call runs the
-        trampoline image it entered with, so every call that ran the fentry
-        runs the fexit, and every setns the barrier judges ran the fentry;
+        trampoline image it entered with, so every setns the barrier judges
+        went through the fentry and the fexit of the image it entered with;
+      - the trampoline still skips a TRACING program, with no fault, when
+        it re-enters on the same CPU (a task preempted inside it, under
+        `preempt=full` or `voluntary`; AL2023 6.12 and 6.18 build
+        `CONFIG_PREEMPT_DYNAMIC` with `PREEMPT_NONE` as the default, so only
+        a `preempt=` boot option makes this possible there). A skipped fexit
+        can leave a stash, and a skipped fentry can let a later setns read
+        it. The kernel counts each skip in the program's
+        `recursion_misses`. The census reads both programs' counts first
+        (`sharedMntnsRecursionMisses`, from the attach receipts) and any
+        miss, or a count it cannot read, is `ErrSharedClassChangeUnstamped`
+        (history unknown, switch refused). The counts only grow, so this
+        lasts until the node restarts. A skip precedes the capable check it
+        misleads, so a census that reads 0 saw no misread before it; a
+        misread between the deciding census and the commit (two skips and a
+        host setns inside those two commands) is not detected;
       - a storage helper can still fail (the task-storage busy lock). Every
         failure of either program bumps `real_owner_mntns_faults`, and a
         stash is read only under the fault count it was written under, so

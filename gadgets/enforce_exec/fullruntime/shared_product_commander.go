@@ -95,6 +95,10 @@ type productCommander struct {
 	// census command; SharedClassChangeAnnotation). classRefusals keeps each
 	// slot's last class-change refusal (ClassChangeEligibility).
 	classChange   bool
+	// k3Misses reads the kernel recursion misses of the K3 setns target
+	// stash (sharedMntnsRecursionMisses). nil with classChange: every
+	// census is history unknown.
+	k3Misses func() (uint64, error)
 	classRefusals sharedClassRefusals
 
 	// image is the G020 image index (shared_product_image.go); nil: every

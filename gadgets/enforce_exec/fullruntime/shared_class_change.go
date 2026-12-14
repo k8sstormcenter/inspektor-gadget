@@ -78,15 +78,17 @@ var (
 // *SharedClassChangeTaintedError gives the counts.
 var ErrSharedClassChangeTainted = errors.New("class change from Audit to Strict refused: the route has Audit history (restart required)")
 
-// ErrSharedClassChangeUnstamped: the census read a K3 cell that does not
-// belong to the route's incarnation, so the route's history is unknown, not
-// tainted. It does not wrap ErrSharedClassChangeTainted (no restart
+// ErrSharedClassChangeUnstamped: the route's K3 history is unknown, not
+// tainted: the census read a K3 cell that does not belong to the route's
+// incarnation, or the setns target stash lost a call (a kernel recursion
+// miss of its fentry or fexit, sharedMntnsRecursionMisses, or misses that
+// cannot be read). It does not wrap ErrSharedClassChangeTainted (no restart
 // wording) and nothing is committed. The product census never returns it:
 // the first publication stamps the cell under the route lock in the same
 // commit that makes the route ACTIVE, and the census reads the cell only
 // for an ACTIVE route of that incarnation under that lock (a foreign cell
 // there is the census's invariant fault). It is the guard of the reply.
-var ErrSharedClassChangeUnstamped = errors.New("class change census: the route's K3 history cell is not this incarnation's (history unknown)")
+var ErrSharedClassChangeUnstamped = errors.New("class change census: the route's K3 history is unknown")
 
 // SharedClassChangeTaintedError is ErrSharedClassChangeTainted with the
 // census it was decided on. Kernel: the commit itself refused (the taint
@@ -286,6 +288,15 @@ func (r *sharedClassRefusals) get(slot uint32, scope uint64) error {
 func (c *productCommander) census(ctx context.Context, slot uint32, cgroup uint64) (SharedClassChangeCensus, error) {
 	if !c.classChange {
 		return SharedClassChangeCensus{}, fmt.Errorf("census: the product object has no class change: %w", ErrSharedNativeUnavailable)
+	}
+	// Before the census command: a miss that let a host setns pass as
+	// the container's own precedes that setns's capable check, so a census
+	// that reads zero here saw no stale stash read before it.
+	if c.k3Misses == nil {
+		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: no setns stash recursion reader: %w", slot, ErrSharedClassChangeUnstamped)
+	}
+	if misses, err := c.k3Misses(); err != nil || misses != 0 {
+		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: setns stash recursion misses %d (%v): %w", slot, misses, err, ErrSharedClassChangeUnstamped)
 	}
 	route, err := c.productRoute(slot)
 	if err != nil {

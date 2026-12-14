@@ -2819,11 +2819,13 @@ static __attribute__((noinline)) int d1_task_in_strict_cgroup(void)
  * task sharing it can change the fd after setns took its file.
  *
  * The stash serves only the call that wrote it:
- *   - every call that ran the fentry runs the fexit, and every setns the
- *     barrier judges ran the fentry first: the fexit is attached before
- *     the fentry, both before rb_capable, and detached in reverse
- *     (nativeattach.Rank); a call runs the trampoline image it entered
- *     with;
+ *   - every setns the barrier judges goes through the fentry and the
+ *     fexit of the trampoline image it entered with: the fexit is attached
+ *     before the fentry, both before rb_capable, and detached in reverse
+ *     (nativeattach.Rank). The trampoline can still skip either program
+ *     on a same-CPU recursion (no fault here): userspace refuses every
+ *     census once their recursion_misses are nonzero
+ *     (sharedMntnsRecursionMisses);
  *   - a storage helper can still fail (the task-storage busy lock). Every
  *     failure of either program bumps real_owner_mntns_faults, and a stash
  *     is read only under the fault count it was written under: one that a
