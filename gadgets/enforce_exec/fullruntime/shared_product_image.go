@@ -75,6 +75,11 @@ var ErrSharedImageIndexUnavailable = errors.New("shared image index unavailable"
 // after reconciliation; the set stays charged and the node is Degraded.
 var errSharedImageUncertain = errors.New("image key operation uncertain")
 
+// errSharedImageReferenced: a discard found the set referenced by a
+// snapshot record (a publication references it, also one that overlapped
+// the discard): the set is live, not a fault.
+var errSharedImageReferenced = errors.New("image set still referenced")
+
 // sharedImageDescriptor is struct se_image_descriptor (72 B).
 type sharedImageDescriptor struct {
 	Scope, Handle, NextOperation, PendingSequence uint64
@@ -342,6 +347,14 @@ func (x *productImageIndex) build(ctx context.Context, slot uint32, scope uint64
 	lost := x.slots[slot] != s || s.retired
 	handle := s.handle
 	x.mu.Unlock()
+	if !lost {
+		state, err := x.state(slot)
+		if err != nil {
+			return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.teardown(ctx, slot, s)))
+		}
+		d := state.Descriptors[s.descriptor]
+		lost = d.Handle != handle || d.Phase != sharedImageComplete
+	}
 	if lost {
 		err := fmt.Errorf("slot %d image set discarded while it was built", slot)
 		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.teardown(ctx, slot, s)))
@@ -492,6 +505,29 @@ func (x *productImageIndex) discard(ctx context.Context, slot uint32) error {
 	return x.discardSet(ctx, slot, s)
 }
 
+// abortFailed settles retired after an ABORT that was refused or whose
+// outcome is unknown: the kernel's phase decides. A set the ABORT left
+// BUILDING or COMPLETE is not retired (a publication that referenced it
+// after the discard's first read keeps using it); a read error keeps it
+// retired (unknown).
+func (x *productImageIndex) abortFailed(slot uint32, s *productImageSlot, handle uint64, err error) error {
+	state, rerr := x.state(slot)
+	if rerr != nil {
+		return errors.Join(err, rerr)
+	}
+	d := state.Descriptors[s.descriptor]
+	if d.Handle != handle || (d.Phase != sharedImageBuilding && d.Phase != sharedImageComplete) {
+		return err
+	}
+	x.mu.Lock()
+	s.retired = false
+	x.mu.Unlock()
+	if d.References != 0 {
+		return fmt.Errorf("%w: slot %d image handle %d by %d snapshot records: %w", errSharedImageReferenced, slot, handle, d.References, err)
+	}
+	return err
+}
+
 // teardown discards the set s of a failed build or publication with a
 // context of its own, bounded by sharedTeardownTimeout, so the caller's
 // ended context never leaves it held. If that fails, s stays tracked with
@@ -504,8 +540,9 @@ func (x *productImageIndex) teardown(ctx context.Context, slot uint32, s *produc
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTeardownTimeout)
 	defer cancel()
 	err := x.discardSet(cleanup, slot, s)
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, errSharedImageReferenced) {
+		// Referenced: a publication holds it; it stays tracked, sealed.
+		return err
 	}
 	x.mu.Lock()
 	if x.slots[slot] == nil {
@@ -561,7 +598,7 @@ func (x *productImageIndex) discardSet(ctx context.Context, slot uint32, s *prod
 		d = state.Descriptors[s.descriptor]
 	}
 	if d.References != 0 {
-		return fmt.Errorf("slot %d image handle %d is still referenced by %d snapshot records", slot, handle, d.References)
+		return fmt.Errorf("%w: slot %d image handle %d by %d snapshot records", errSharedImageReferenced, slot, handle, d.References)
 	}
 	if d.Phase == sharedImageBuilding || d.Phase == sharedImageComplete {
 		x.mu.Lock()
@@ -569,7 +606,7 @@ func (x *productImageIndex) discardSet(ctx context.Context, slot uint32, s *prod
 		x.mu.Unlock()
 		code, err := x.command(ctx, sharedImageAbort, slot, s, 0, nil)
 		if err := sharedProductCodeError("image abort", code, err); err != nil {
-			return err
+			return x.abortFailed(slot, s, handle, err)
 		}
 		// The kernel refuses inserts from here on. Read the count again:
 		// a concurrent build's KEYS or SEAL may have landed after the
@@ -654,31 +691,34 @@ func (x *productImageIndex) faulted(slot uint32, s *productImageSlot, err error)
 	return err
 }
 
-// retryFaulted retries, once per sharedImageRetryInterval, the discard of
-// every tracked set with a fault on a quiescent slot (a teardown that
-// failed or timed out once), each bounded by sharedTeardownTimeout, so a
-// one-time failure heals without a new build of the slot. A set still
-// referenced is refused by discardSet and stays.
-func (x *productImageIndex) retryFaulted() {
-	now := time.Now()
-	type faulted struct {
-		slot uint32
-		s    *productImageSlot
+// retryFaulted retries the discard of one tracked set with a fault on a
+// quiescent slot (a teardown that failed or timed out once) whose retry is
+// due (each set at most once per sharedImageRetryInterval), bounded by
+// sharedTeardownTimeout, so a one-time failure heals without a new build
+// of the slot. It runs at each stage and from the publisher's retry
+// ticker (startImageRetry), never from health, which only reads.
+func (x *productImageIndex) retryFaulted(ctx context.Context) {
+	if x == nil {
+		return
 	}
-	var due []faulted
+	now := time.Now()
+	var slot uint32
+	var due *productImageSlot
 	x.mu.Lock()
-	for slot, s := range x.slots {
-		if s.fault != nil && !now.Before(s.retryAt) && x.busy[slot] == 0 {
+	for i, s := range x.slots {
+		if s.fault != nil && !now.Before(s.retryAt) && x.busy[i] == 0 {
 			s.retryAt = now.Add(sharedImageRetryInterval)
-			due = append(due, faulted{slot, s})
+			slot, due = i, s
+			break
 		}
 	}
 	x.mu.Unlock()
-	for _, f := range due {
-		ctx, cancel := context.WithTimeout(context.Background(), sharedTeardownTimeout)
-		_ = x.discardSet(ctx, f.slot, f.s) // success forgets it; else retried later
-		cancel()
+	if due == nil {
+		return
 	}
+	ctx, cancel := context.WithTimeout(ctx, sharedTeardownTimeout)
+	defer cancel()
+	_ = x.discardSet(ctx, slot, due) // success forgets it; else retried later
 }
 
 // health compares every quiescent slot's kernel key cells with the ledger
@@ -691,7 +731,6 @@ func (x *productImageIndex) health() error {
 	if x == nil {
 		return nil
 	}
-	x.retryFaulted()
 	var result error
 	for slot := range x.slotsMax {
 		generation, idle := x.quiescent(slot)

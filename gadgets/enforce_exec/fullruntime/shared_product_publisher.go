@@ -685,7 +685,28 @@ func (p *productRoutePublisher) Route(slot uint32) (SharedRouteState, error) {
 	return p.cmd.route(slot)
 }
 
-// Close stops the stuck-slot pollers. Latched slots are destroyed with the
+// startImageRetry retries the image index's faulted discards, one set per
+// tick of every, so a one-time teardown failure heals on a node with no
+// later stage. The goroutine belongs to p: Close cancels pollCtx and
+// joins it (pollers.Wait); each retry is bounded by sharedTeardownTimeout.
+func (p *productRoutePublisher) startImageRetry(x *productImageIndex, every time.Duration) {
+	p.pollers.Add(1)
+	go func() {
+		defer p.pollers.Done()
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-p.pollCtx.Done():
+				return
+			case <-t.C:
+				x.retryFaulted(p.pollCtx)
+			}
+		}
+	}()
+}
+
+// Close stops the stuck-slot pollers and the image retry. Latched slots are destroyed with the
 // collection.
 func (p *productRoutePublisher) Close() error {
 	p.cancel()

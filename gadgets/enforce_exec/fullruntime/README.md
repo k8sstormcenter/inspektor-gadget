@@ -1420,7 +1420,10 @@ User-approved G025 capacity thresholds:
     cgroup is `ErrSharedRetryableRefusal`; a route slot that is free or
     another cgroup's is `ErrSharedRouteFree`; an image without the switch
     is `ErrSharedNativeUnavailable`. A census error comes before any
-    publish, and the staged object, if any, is released. A revision's
+    committed publish (a publish the kernel refused, which BPF undid,
+    can come before the census that runs again in the retry loop), and
+    the staged object, if any, is released, or orphaned (still held)
+    and retried by each later stage if its release fails. A revision's
     error wraps `ErrSharedRevisionNotCommitted` only when the census had
     read the route ACTIVE for the binding's cgroup and then failed (the
     command, its context, its code or its reply), the admin thread is
@@ -1793,9 +1796,12 @@ a failed build or publication (BEGIN, the ledger reservation, the keys,
 the publish) and of a recycle runs with a context of its own, bounded by
 the same timeout. If it fails, the set stays tracked with a fault, the
 slot's next build discards it first, and health reports it (Degraded)
-until it is released, or until health retries its discard (at most every
-30 s, each bounded by the same timeout), so a one-time failure heals
-without a new build. A discard counts the keys to delete after its ABORT,
+until it is released. Each stage, and a retry ticker of the publisher
+(stopped and joined by its Close), retry the discard of one faulted set
+at a time, at most every 30 s per set and bounded by the same timeout, so
+a one-time failure heals without a new build; health only reads. A
+discard whose ABORT the kernel refused because a publication referenced
+the set in the meantime leaves it live: not retired, not faulted. A discard counts the keys to delete after its ABORT,
 when the kernel refuses inserts, so a build's keys that landed while a
 recycle discarded the set are deleted too; such a build fails and never
 returns the retired set. A discard derives the keys already deleted from

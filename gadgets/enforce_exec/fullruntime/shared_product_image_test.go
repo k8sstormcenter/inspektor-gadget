@@ -1174,38 +1174,38 @@ func TestSharedProductImageDiscardCountsKeysLandedBeforeAbort(t *testing.T) {
 	}
 }
 
-// TestSharedProductImageFaultedTeardownRetriedByHealth: a teardown whose
-// ABORT runs past the teardown deadline leaves the set tracked with a
-// fault. With no new build of the slot, health's next retry (once the
-// retry interval has passed) discards it and the fault clears.
-func TestSharedProductImageFaultedTeardownRetriedByHealth(t *testing.T) {
-	f := newSharedImageIndexFixture(t, 17)
+// faultImageSlot0 builds slot 0 and fails its teardown once (ABORT
+// refused with INVARIANT): the set stays tracked with a fault.
+func faultImageSlot0(t *testing.T, f *sharedImageIndexFixture) *productImageSlot {
+	t.Helper()
 	x := f.cmd.image
 	if _, _, err := x.build(t.Context(), 0, 10, sharedImageTestInit); err != nil {
 		t.Fatal(err)
 	}
-	run := x.run
-	x.run = func(ctx context.Context, name string, body []byte) (uint32, error) {
-		if binary.LittleEndian.Uint32(body[16:]) == sharedImageAbort {
-			code, _ := run(ctx, name, body)
-			<-ctx.Done()
-			return code, ctx.Err()
+	f.fakes[sharedImageCommand].respond = func(r []byte) uint32 {
+		if binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) == sharedImageAbort {
+			return sharedProductInvariant
 		}
-		return run(ctx, name, body)
+		return f.kernel.command(r)
 	}
-	if err := x.teardownSlot(t.Context(), 0); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected deadline, got %v", err)
+	if err := x.teardownSlot(t.Context(), 0); err == nil {
+		t.Fatal("teardown with a failing ABORT succeeded")
 	}
-	x.run = run
-	if err := x.health(); err == nil {
-		t.Fatal("faulted set not reported before its retry is due")
-	}
+	f.fakes[sharedImageCommand].respond = f.kernel.command
 	x.mu.Lock()
-	x.slots[0].retryAt = time.Time{} // the retry interval passed
-	x.mu.Unlock()
-	if err := x.health(); err != nil {
-		t.Fatalf("health after the retry: %v", err)
+	defer x.mu.Unlock()
+	s := x.slots[0]
+	if s == nil || s.fault == nil {
+		t.Fatalf("set after the failed teardown: %+v", s)
 	}
+	s.retryAt = time.Time{} // its retry is due
+	return s
+}
+
+// assertImageSlot0Free: the set was discarded and forgotten.
+func assertImageSlot0Free(t *testing.T, f *sharedImageIndexFixture) {
+	t.Helper()
+	x := f.cmd.image
 	x.mu.Lock()
 	tracked := len(x.slots)
 	x.mu.Unlock()
@@ -1214,5 +1214,101 @@ func TestSharedProductImageFaultedTeardownRetriedByHealth(t *testing.T) {
 	f.kernel.mu.Unlock()
 	if tracked != 0 || descriptors != [2]sharedImageDescriptor{} {
 		t.Fatalf("after the retry: %d tracked, %+v", tracked, descriptors)
+	}
+	if err := x.health(); err != nil {
+		t.Fatalf("health after the retry: %v", err)
+	}
+}
+
+// TestSharedProductImageHealthOnlyReads: with a faulted set whose retry is
+// due and whose ABORT would hang, health reports the fault at once and
+// sends no kernel command; the next stage's retry heals it.
+func TestSharedProductImageHealthOnlyReads(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 3)
+	x := f.cmd.image
+	faultImageSlot0(t, f)
+	run := x.run
+	var commands atomic.Int32
+	x.run = func(ctx context.Context, name string, body []byte) (uint32, error) {
+		commands.Add(1)
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	start := time.Now()
+	err := x.health()
+	took := time.Since(start)
+	x.run = run
+	if err == nil || commands.Load() != 0 || took > time.Second {
+		t.Fatalf("health: %v after %v, %d kernel commands", err, took, commands.Load())
+	}
+	_, policy := sharedCompiledTestPolicy(t)
+	object, _, err := f.cmd.stage(t.Context(), policy)
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	f.cmd.settle(object)
+	assertImageSlot0Free(t, f)
+}
+
+// TestSharedProductImageRetryTicker: the publisher's image retry heals a
+// faulted set with no stage or build, and Close joins it.
+func TestSharedProductImageRetryTicker(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 3)
+	faultImageSlot0(t, f)
+	p := newProductRoutePublisher(f.cmd, nil)
+	p.startImageRetry(f.cmd.image, 10*time.Millisecond)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		f.cmd.image.mu.Lock()
+		tracked := len(f.cmd.image.slots)
+		f.cmd.image.mu.Unlock()
+		if tracked == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the retry ticker never discarded the faulted set")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertImageSlot0Free(t, f)
+}
+
+// TestSharedProductImageDiscardRefusedReferenced: a recycle's discard
+// reads the set unreferenced, then an overlapping publication references
+// it before the ABORT, which the kernel refuses. The set stays live: not
+// retired, not faulted, still sealed for revisions.
+func TestSharedProductImageDiscardRefusedReferenced(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 3)
+	x := f.cmd.image
+	handle, _, err := x.build(t.Context(), 0, 10, sharedImageTestInit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.fakes[sharedImageCommand].respond = func(r []byte) uint32 {
+		if binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) == sharedImageAbort {
+			f.kernel.mu.Lock()
+			f.kernel.state[0].Descriptors[0].References++ // the publication
+			f.kernel.mu.Unlock()
+		}
+		return f.kernel.command(r)
+	}
+	err = x.teardownSlot(t.Context(), 0)
+	x.mu.Lock()
+	s := x.slots[0]
+	x.mu.Unlock()
+	if s == nil || s.retired || s.fault != nil {
+		t.Fatalf("referenced set after the refused ABORT: %+v", s)
+	}
+	if !errors.Is(err, errSharedImageReferenced) {
+		t.Fatalf("discard of a set referenced before its ABORT: %v", err)
+	}
+	if got, _ := x.sealed(0, 10); got != handle {
+		t.Fatalf("sealed handle %d, want %d", got, handle)
+	}
+	if err := x.health(); err != nil {
+		t.Fatalf("health: %v", err)
 	}
 }

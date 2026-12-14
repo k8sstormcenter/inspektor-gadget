@@ -148,9 +148,10 @@ var errSharedPublishUnknown = errors.New("publication outcome unknown")
 
 // ErrSharedRevisionNotCommitted wraps a revision's error exactly when the
 // slot's previous route is still in force, at the previous generation, and
-// the staged object (if any) was released: the route read back after a lost
-// reply, a cancelled context or a failed undo proves the kernel did not
-// commit it; or the publish never reached the kernel; or a class-change
+// the staged object (if any) was released, or orphaned (still held) when
+// its release failed and retried by each later stage: the route read back
+// after a lost reply, a cancelled context or a failed undo proves the
+// kernel did not commit it; or the publish never reached the kernel; or a class-change
 // census failed (transport, context, code or reply) on a route it had read
 // ACTIVE for the binding's cgroup, read again unchanged after the failure,
 // with the admin thread still running. A census that finds the route free,
@@ -334,6 +335,7 @@ func (c *productCommander) stage(ctx context.Context, policy sharedCompiledPolic
 	defer c.stageMu.Unlock()
 	c.retryOrphans(ctx)
 	c.retryStale(ctx)
+	c.image.retryFaulted(ctx)
 	admission, err := c.profile.Validate()
 	if err != nil {
 		return 0, 0, err
