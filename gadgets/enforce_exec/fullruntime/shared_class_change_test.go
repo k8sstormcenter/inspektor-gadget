@@ -695,3 +695,34 @@ func TestSharedClassChangeCensusDecode(t *testing.T) {
 		t.Fatal("short reply decoded")
 	}
 }
+
+// TestProductCommanderClassChangeCensusErrorNotCommitted: an Audit -> Strict
+// revision whose census fails, before staging (the pre-check) or after it
+// (the census right before the publish), committed nothing: the error wraps
+// ErrSharedRevisionNotCommitted, never an unknown outcome, and the staged
+// object is released.
+func TestProductCommanderClassChangeCensusErrorNotCommitted(t *testing.T) {
+	for _, failing := range []int{1, 2} {
+		t.Run([]string{"", "pre-check", "before the publish"}[failing], func(t *testing.T) {
+			f := newSharedCommanderFixture(t)
+			k := installSharedClassChangeKernel(t, f, sharedClassAudit)
+			census, published := f.cmd.control.programs[sharedClassChangeCensusCommand], len(k.requests)
+			drop := func() { delete(f.cmd.control.programs, sharedClassChangeCensusCommand) }
+			if failing == 1 {
+				drop()
+			} else {
+				k.onCensus = func(*sharedClassChangeKernel) { drop() }
+			}
+			_, err := f.cmd.revise(t.Context(), 0, 100, sharedClassChangeTestPolicy(t, sharedClassStrict, 1, true))
+			if err == nil || !errors.Is(err, ErrSharedRevisionNotCommitted) || errors.Is(err, errSharedPublishUnknown) {
+				t.Fatalf("revise with census %d failing: %v, want ErrSharedRevisionNotCommitted", failing, err)
+			}
+			f.cmd.control.programs[sharedClassChangeCensusCommand] = census
+			f.cmd.mu.Lock()
+			defer f.cmd.mu.Unlock()
+			if k.censuses != failing-1 || len(k.requests) != published || len(f.cmd.used) != 1 || len(f.cmd.orphans) != 0 || len(f.cmd.staging) != 0 {
+				t.Fatalf("censuses %d publishes %d used %v orphans %v staging %v", k.censuses, len(k.requests)-published, f.cmd.used, f.cmd.orphans, f.cmd.staging)
+			}
+		})
+	}
+}

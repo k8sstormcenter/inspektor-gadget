@@ -1419,7 +1419,9 @@ User-approved G025 capacity thresholds:
   - Census errors: a route that is not ACTIVE for this incarnation and
     cgroup is `ErrSharedRetryableRefusal`; a route slot that is free or
     another cgroup's is `ErrSharedRouteFree`; an image without the switch
-    is `ErrSharedNativeUnavailable`.
+    is `ErrSharedNativeUnavailable`. A census error comes before any
+    publish, so a revision's error also wraps
+    `ErrSharedRevisionNotCommitted`; the staged object, if any, is released.
   - Eligibility: `BindingSession.ClassChangeEligibility` runs the same
     census on the binding's published route and returns it, its verdict
     and the route's last class-change refusal (`ErrSharedClassChangeTainted`
@@ -1774,6 +1776,13 @@ read-back decides:
 Every other refusal of a revision (`RETRY`, `BUSY`, `TAINTED`, a drain
 timeout, a census refusal) is a reply with no error, so BPF undid it, and
 its staged object is released at once.
+
+A stage that fails (a refused command, or a context that ended during a
+WRITE or FINALIZE) aborts its object at once with a context of its own,
+bounded by a short timeout, so the caller's ended context never leaves it
+LOADING. If the abort itself fails, the object is kept as an orphan and
+each later stage retries its release first: a LOADING orphan is aborted, a
+READY one retired and reclaimed. Nothing stays held for the node's life.
 
 Refused adoptions are reported in three places, until the slot is recycled:
 `SharedBindingStatus.Adoption`, `NodeEnforcer.AdoptionReport` (the slots and

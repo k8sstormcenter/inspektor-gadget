@@ -36,8 +36,9 @@ const (
 
 // sharedObjectPhase values (SE_OBJECT_*).
 const (
-	sharedObjectFree  = 0
-	sharedObjectReady = 2
+	sharedObjectFree    = 0
+	sharedObjectLoading = 1
+	sharedObjectReady   = 2
 )
 
 // sharedBytesMap is the read-only map surface the commander needs.
@@ -147,8 +148,9 @@ var errSharedPublishUnknown = errors.New("publication outcome unknown")
 
 // ErrSharedRevisionNotCommitted wraps a revision's command error (a lost
 // reply, a cancelled context, a failed undo) when the route read back proves
-// the kernel did not commit it: the route still holds the previous
-// generation, and the staged object was released.
+// the kernel did not commit it, or when it failed before any publish (a
+// publish never run, a class-change census error): the route still holds
+// the previous generation, and the staged object was released.
 var ErrSharedRevisionNotCommitted = errors.New("revision not committed")
 
 // sharedRouteActive is SE_ROUTE_ACTIVE.
@@ -193,6 +195,7 @@ func newProductCommander(control *sharedProductControl, routes, objects, adoptSt
 // sharedObjectState is the part of se_object the stager reads.
 type sharedObjectState struct {
 	Generation   uint64
+	Attempt      uint64 // the stage attempt BEGIN set: a LOADING object's abort needs it
 	Phase, Pins  uint32
 	Length, Rule uint32
 }
@@ -204,6 +207,7 @@ func decodeSharedObject(raw []byte) (sharedObjectState, error) {
 	// se_shared_object: lock (4) + pad (4), then se_object.
 	return sharedObjectState{
 		Generation: binary.LittleEndian.Uint64(raw[8:]),
+		Attempt:    binary.LittleEndian.Uint64(raw[16:]),
 		Phase:      binary.LittleEndian.Uint32(raw[48:]),
 		Length:     binary.LittleEndian.Uint32(raw[52:]),
 		Pins:       binary.LittleEndian.Uint32(raw[60:]),
@@ -380,7 +384,13 @@ func (c *productCommander) stage(ctx context.Context, policy sharedCompiledPolic
 		return run(sharedProductStageBody(sharedStageFinalize, chosen, 0, policy.Rules, policy.Class, generation, attempt, nil))
 	}()
 	if stageErr != nil {
-		abort := run(sharedProductStageBody(sharedStageAbort, chosen, 0, 0, 0, generation, attempt, nil))
+		// Not ctx: a stage that failed because ctx ended must still abort,
+		// else the object stays LOADING; a failed abort is retried by
+		// release (an orphan).
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTeardownTimeout)
+		code, err := c.control.run(abortCtx, "opaque_real_policy_stage", sharedProductStageBody(sharedStageAbort, chosen, 0, 0, 0, generation, attempt, nil))
+		cancel()
+		abort := sharedProductCodeError("stage", code, err)
 		c.mu.Lock()
 		if abort == nil {
 			delete(c.used, chosen)
@@ -494,13 +504,24 @@ func (c *productCommander) release(ctx context.Context, object uint32) bool {
 	if err != nil {
 		return false
 	}
-	if state.Phase == sharedObjectReady {
-		if code, err := c.control.run(ctx, "opaque_real_policy_stage", sharedProductStageBody(sharedStageRetire, object, 0, 0, 0, state.Generation, 0, nil)); err != nil || code != sharedProductOK {
+	op := func(op uint32, attempt uint64) bool {
+		code, err := c.control.run(ctx, "opaque_real_policy_stage", sharedProductStageBody(op, object, 0, 0, 0, state.Generation, attempt, nil))
+		return err == nil && code == sharedProductOK
+	}
+	switch state.Phase {
+	case sharedObjectFree:
+	case sharedObjectLoading:
+		// RECLAIM refuses a LOADING object: ABORT frees it, with the
+		// generation and attempt its BEGIN set.
+		if !op(sharedStageAbort, state.Attempt) {
 			return false
 		}
-	}
-	if state.Phase != sharedObjectFree {
-		if code, err := c.control.run(ctx, "opaque_real_policy_stage", sharedProductStageBody(sharedStageReclaim, object, 0, 0, 0, state.Generation, 0, nil)); err != nil || code != sharedProductOK {
+	case sharedObjectReady:
+		if !op(sharedStageRetire, 0) || !op(sharedStageReclaim, 0) {
+			return false
+		}
+	default: // RETIRING
+		if !op(sharedStageReclaim, 0) {
 			return false
 		}
 	}
@@ -670,7 +691,8 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 			// pre-check (a tainted route stages nothing). The commit's token
 			// comes from the census right before the first publish.
 			if census, err = c.census(ctx, slot, cgroup); err != nil {
-				return 0, fmt.Errorf("revise slot %d: class-change census: %w", slot, err)
+				// Not committed: nothing is staged yet.
+				return 0, fmt.Errorf("revise slot %d: class-change census: %w: %w", slot, err, ErrSharedRevisionNotCommitted)
 			}
 			if !census.Eligible() {
 				refusal := &SharedClassChangeTaintedError{Slot: slot, Census: census}
@@ -730,7 +752,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 		if census, err = c.census(ctx, slot, cgroup); err != nil {
 			// Not committed: census only: before the first publish, or after a publish that returned RETRY/BUSY with no error.
 			c.discard(context.WithoutCancel(ctx), object)
-			return 0, fmt.Errorf("revise slot %d: class-change census: %w", slot, err)
+			return 0, fmt.Errorf("revise slot %d: class-change census: %w: %w", slot, err, ErrSharedRevisionNotCommitted)
 		}
 		if !census.Eligible() {
 			// Not committed: census only: before the first publish, or after a publish that returned RETRY/BUSY with no error.
