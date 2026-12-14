@@ -219,6 +219,25 @@ static void unevaluated_birth(void)
 	assert(se_k3_audit_recheck(0, 0, AUDIT, 1) == SE_K3_UNSELECTED);
 }
 
+/* An unevaluated birth or a root barrier setns of an untracked task (a
+ * runtime exec entry) moves the sequence, which the census token then
+ * matches once the entry is gone; a tracked task's is sticky for the
+ * incarnation. */
+static void untracked_event(void)
+{
+	reset();
+	se_k3_untracked_locked(&k, 1);
+	se_k3_untracked_locked(&k, 1);
+	assert(k.taint_sequence == 2 && !k.sticky);
+	assert(se_k3_tainted_locked(&k, INC, 0));
+	assert(!se_k3_tainted_locked(&k, INC, 2));
+	se_k3_untracked_locked(&k, 0);
+	assert(k.taint_sequence == 2 && k.sticky == 1);
+	assert(se_k3_tainted_locked(&k, INC, 2));
+	se_k3_untracked_locked(0, 1);
+	se_k3_untracked_locked(0, 0);
+}
+
 /* The Audit -> Strict commit check. */
 static void commit_check(void)
 {
@@ -260,6 +279,7 @@ int main(int argc, char **argv)
 		{ "exec-fault-moved", exec_fault_moved },
 		{ "mapping-gate-fault", mapping_gate_fault },
 		{ "unevaluated-birth", unevaluated_birth },
+		{ "untracked-event", untracked_event },
 		{ "commit-check", commit_check },
 	};
 	if (argc != 2)

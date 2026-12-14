@@ -2805,8 +2805,10 @@ static __attribute__((noinline)) int d1_task_in_strict_cgroup(void)
  * the mount namespace. README, "Root barrier".
  *
  * Denials are counted (root_barrier_counters), not reported as verdict
- * events. noinline: off the caller's frame. */
-static __attribute__((noinline)) int real_owner_root_barrier_coverage(void)
+ * events. noinline: off the caller's frame. setns: the operation is a
+ * setns (K3: an untracked task's setns moves the taint sequence, not
+ * sticky, se_k3_untracked_locked). */
+static __attribute__((noinline)) int real_owner_root_barrier_coverage(int setns)
 {
 	__u64 cgroup = bpf_get_current_cgroup_id();
 	if (!cgroup)
@@ -2826,6 +2828,8 @@ static __attribute__((noinline)) int real_owner_root_barrier_coverage(void)
 		return 2;
 	/* K3: looked up before the lock (never under it). */
 	struct se_k3_route *k3 = real_owner_k3_lookup(slot);
+	__u64 key = (__u64)bpf_get_current_task_btf();
+	int untracked = setns && !bpf_map_lookup_elem(&se_opaque_keys, &key);
 	int coverage = 0;
 	bpf_spin_lock(&a->lock);
 	if ((__u32)loc != a->payload_slot ||
@@ -2839,12 +2843,16 @@ static __attribute__((noinline)) int real_owner_root_barrier_coverage(void)
 	else
 		/* Live mode switch K3: the barrier judges only an operation it
 		 * would deny, so an Audit route here is a root or mount
-		 * operation Strict refuses: sticky history (shared_k3.h). */
-		se_k3_sticky_locked(k3);
+		 * operation Strict refuses: sticky history (shared_k3.h),
+		 * the sequence for an untracked task's setns. */
+		se_k3_untracked_locked(k3, untracked);
 	bpf_spin_unlock(&a->lock);
 	return coverage;
 }
-#define ROOT_BARRIER_COVERED(task) real_owner_root_barrier_coverage()
+/* Expanded only in root_barrier_judge, whose parameter `op` names the
+ * operation (TestK3SourcePins pins both). */
+#define ROOT_BARRIER_COVERED(task) \
+	real_owner_root_barrier_coverage(op == ROOT_BARRIER_SETNS)
 /* The task_alloc body runs inline in
  * opaque_real_owner_child_source_candidate, before the product allocates
  * any state for the child. */
@@ -4367,7 +4375,9 @@ real_owner_child_birth_stamp(struct task_struct *child)
  * into its cgroup, so a census between the two reads the moved sequence
  * and walks without the child, and a commit with that sequence would
  * pass. A rare constructor failure refusing Audit -> Strict for the
- * route's life fails closed. 1 denies. */
+ * route's life fails closed. A forking task with no TASK (a runtime exec
+ * entry, ENTRY) moves the sequence instead: the census counts it while it
+ * forks (se_k3_untracked_locked). 1 denies. */
 static __attribute__((noinline)) int real_owner_k3_unevaluated_birth(void)
 {
 	__u64 cgroup = bpf_get_current_cgroup_id();
@@ -4382,13 +4392,15 @@ static __attribute__((noinline)) int real_owner_k3_unevaluated_birth(void)
 	struct se_k3_route *k3 = real_owner_k3_lookup(slot);
 	if (!a)
 		return 0;
+	__u64 key = (__u64)bpf_get_current_task_btf();
+	int untracked = !bpf_map_lookup_elem(&se_opaque_keys, &key);
 	bpf_spin_lock(&a->lock);
 	int live = a->incarnation && a->incarnation == (__u32)(loc >> 32) &&
 		   a->cgroup_identity == cgroup &&
 		   a->phase == SE_ROUTE_ACTIVE && !a->adopting;
 	int d = se_k3_audit_recheck(live, live, a->execution_class, 1);
 	if (d == SE_K3_AUDIT)
-		se_k3_sticky_locked(k3);
+		se_k3_untracked_locked(k3, untracked);
 	bpf_spin_unlock(&a->lock);
 	return d == SE_K3_DENY;
 }

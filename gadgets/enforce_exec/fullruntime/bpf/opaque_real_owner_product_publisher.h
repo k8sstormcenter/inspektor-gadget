@@ -1933,8 +1933,10 @@ int opaque_real_adopt_finish(struct opaque_real_adopt_request *r)
  * route lock FIRST, then walks the cgroup's tasks once (as
  * opaque_real_adopt_finish does) and counts:
  *   untracked    no se_opaque_keys entry (ENTRY; an unevaluated birth's
- *                child too, but that birth bumps sticky, since the child
- *                joins its cgroup only after the bump);
+ *                child too: a tracked parent's birth bumps sticky, since
+ *                the child joins its cgroup only after the bump; an
+ *                untracked parent's moves the sequence, and this walk
+ *                counts the parent while it forks);
  *   tainted      the TASK taint word is set (shared_k3.h);
  *   quarantined  the TASK is QUARANTINED;
  *   unreadable   a TASK whose payload could not be read as this locator's

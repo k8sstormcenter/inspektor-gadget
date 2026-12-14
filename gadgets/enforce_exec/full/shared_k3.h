@@ -25,7 +25,10 @@
  *                   Strict; and an unevaluated birth, whose child joins
  *                   its cgroup only at cgroup_post_fork, after the bump,
  *                   so a census in between could not see it. Nonzero refuses Audit -> Strict for the rest of
- *                   the incarnation (the container's life). */
+ *                   the incarnation (the container's life). An
+ *                   unevaluated birth or a root barrier setns by an
+ *                   untracked task moves the sequence instead
+ *                   (se_k3_untracked_locked). */
 struct se_k3_route {
 	__u32 incarnation, reserved;
 	__u64 taint_sequence, sticky;
@@ -45,6 +48,34 @@ se_k3_sticky_locked(struct se_k3_route *k)
 {
 	if (k)
 		k->sticky++;
+}
+
+/* An unevaluated birth or a root barrier setns under Audit, route lock
+ * held (the caller passes only those two events). untracked: the current
+ * task has no TASK (no se_opaque_keys entry): a runtime exec entry (runc's
+ * stages, the command it starts) or a task born of one. Such a task never
+ * gains a TASK (a TASK is built only at a birth whose parent has one, or
+ * by an adoption, which a first publication follows and resets this
+ * cell), so the census counts it untracked, with every task it forks,
+ * while any of them lives in the cgroup:
+ *   birth  the forking task is in the cgroup, alive, from task_alloc until
+ *          cgroup_post_fork links the child, so a census after the bump
+ *          counts the parent or the child; a census before it reads a
+ *          sequence that moved, and the commit refuses;
+ *   setns  joins an existing namespace: it changes only the caller's
+ *          namespaces and root, which its untracked descendants inherit;
+ *          it creates no mount and no namespace. What outlives them (a
+ *          mount, unshare, chroot, pivot_root) is its own root barrier
+ *          operation, which stays sticky.
+ * The sequence moves. A tracked task leaves no mark the census counts:
+ * sticky, as before. */
+static __attribute__((always_inline)) inline void
+se_k3_untracked_locked(struct se_k3_route *k, int untracked)
+{
+	if (untracked)
+		se_k3_taint_locked(k);
+	else
+		se_k3_sticky_locked(k);
 }
 
 /* A first publication's commit, route lock held: the new incarnation

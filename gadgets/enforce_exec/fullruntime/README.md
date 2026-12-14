@@ -1335,7 +1335,19 @@ User-approved G025 capacity thresholds:
       charged to: a tracked task's word and the sequence, an
       unverified TASK sticky, an untracked task the sequence. "Birth" is
       `real_owner_k3_unevaluated_birth`: sticky on the cgroup's Audit
-      route. `TestK3ExitTable` pins each row's code and checks that this
+      route, or the sequence when the forking task has no TASK
+      (`se_k3_untracked_locked`).
+      An untracked task (a runtime exec entry such as `kubectl exec`:
+      runc's stages and the command they start) never gains a TASK, and
+      neither does any task it forks, so the census counts all of them
+      while they live. Its unevaluated births and its root barrier setns
+      therefore move the sequence, not sticky: a fork's parent is in the
+      cgroup until `cgroup_post_fork` links the child, and a setns joins
+      an existing namespace and changes only the joining task. The switch
+      is refused while such a task lives and allowed after the last one
+      exits. Every other root barrier operation (mount, unshare, a
+      namespace clone, chroot, pivot_root, a new user namespace) and every
+      event of a tracked task stays sticky. `TestK3ExitTable` pins each row's code and checks that this
       table names it.
 
       | Exit | Why Strict refuses | K3 action |
@@ -1357,7 +1369,7 @@ User-approved G025 capacity thresholds:
       | `fork: source refusal` | birth admission fault, terminal fault, ENTRY, failed prepare, failed birth receipt or park | birth |
       | `fork: missing target` | the source's tail call missed | birth |
       | `fork: target failure` | the target constructed no TASK | birth |
-      | `root barrier` | chroot, pivot_root, user namespace, namespace clone, unshare or setns, mount operations | sticky where the class is read (`real_owner_root_barrier_coverage`); a Strict route is covered and denies |
+      | `root barrier` | chroot, pivot_root, user namespace, namespace clone, unshare or setns, mount operations | sticky where the class is read (`real_owner_root_barrier_coverage`), the sequence for a setns by an untracked task; a Strict route is covered and denies |
       | `mapping gate` | an executable mapping the gate denies | `em_k3_would_deny`: re-check, sticky; a Strict re-check denies (`se_k3_refuse_class`); a final pass never judges again (the Audit class decides), and both hook exits clamp a positive value to 0, because AL2023 6.12's verifier refuses an LSM exit of 1 that 6.18 proves unreachable |
 
       A terminal that fails before its commit keeps its receipt: the retry
