@@ -1990,13 +1990,23 @@ int opaque_real_route_census(struct opaque_real_route_census_request *r)
 	    route->cgroup_identity == cgroup && route->payload_slot == slot &&
 	    route->phase == SE_ROUTE_ACTIVE) {
 		live = 1;
-		sequence = k3->taint_sequence;
-		sticky = k3->sticky;
 		stamped = k3->incarnation == incarnation;
+		/* Only this incarnation's history: never a foreign cell's. */
+		if (stamped) {
+			sequence = k3->taint_sequence;
+			sticky = k3->sticky;
+		}
 	}
 	bpf_spin_unlock(&route->lock);
 	if (!live)
 		return OPAQUE_REAL_CMD_REFUSED;
+	/* The first publication stamps the cell (se_k3_reset_locked) under
+	 * the route lock in the commit that makes the route ACTIVE, and only
+	 * se_route_open_locked gives the slot a new incarnation (FREE ->
+	 * PREPARING): an ACTIVE route of this incarnation with a foreign cell
+	 * is an invariant fault, not history (unknown, never tainted). */
+	if (!stamped)
+		return OPAQUE_REAL_CMD_INVARIANT;
 	r->taint_sequence = sequence;
 	r->sticky = sticky;
 	r->stamped = stamped;

@@ -662,6 +662,17 @@ func TestSharedClassChangeEligibilityMatchesPublish(t *testing.T) {
 			k.census = clean
 			edit(&k.census)
 			e, err := f.cmd.classChangeEligibility(t.Context(), 0, 100)
+			if name == "unstamped" {
+				// Unknown history, not Audit history: no census, no
+				// publish, and never the restart-required refusal.
+				_, perr := f.cmd.revise(t.Context(), 0, 100, sharedClassChangeTestPolicy(t, sharedClassStrict, 1, true))
+				for _, err := range []error{err, perr} {
+					if !errors.Is(err, ErrSharedClassChangeUnstamped) || errors.Is(err, ErrSharedClassChangeTainted) {
+						t.Fatalf("unstamped: %v, want ErrSharedClassChangeUnstamped only", err)
+					}
+				}
+				return
+			}
 			if err != nil || e.Census != k.census {
 				t.Fatalf("eligibility %+v %v", e, err)
 			}

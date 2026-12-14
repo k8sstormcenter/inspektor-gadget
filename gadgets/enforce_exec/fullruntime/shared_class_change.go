@@ -78,6 +78,16 @@ var (
 // *SharedClassChangeTaintedError gives the counts.
 var ErrSharedClassChangeTainted = errors.New("class change from Audit to Strict refused: the route has Audit history (restart required)")
 
+// ErrSharedClassChangeUnstamped: the census read a K3 cell that does not
+// belong to the route's incarnation, so the route's history is unknown, not
+// tainted. It does not wrap ErrSharedClassChangeTainted (no restart
+// wording) and nothing is committed. The product census never returns it:
+// the first publication stamps the cell under the route lock in the same
+// commit that makes the route ACTIVE, and the census reads the cell only
+// for an ACTIVE route of that incarnation under that lock (a foreign cell
+// there is the census's invariant fault). It is the guard of the reply.
+var ErrSharedClassChangeUnstamped = errors.New("class change census: the route's K3 history cell is not this incarnation's (history unknown)")
+
 // SharedClassChangeTaintedError is ErrSharedClassChangeTainted with the
 // census it was decided on. Kernel: the commit itself refused (the taint
 // sequence moved after the census, or the cell is stale); Census is then
@@ -297,7 +307,11 @@ func (c *productCommander) census(ctx context.Context, slot uint32, cgroup uint6
 	default:
 		return SharedClassChangeCensus{}, sharedProductCodeError("census", code, nil)
 	}
-	return decodeSharedProductCensus(out)
+	census, err := decodeSharedProductCensus(out)
+	if err == nil && !census.Stamped {
+		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: %w", slot, ErrSharedClassChangeUnstamped)
+	}
+	return census, err
 }
 
 // classChangeEligibility is the advisory census of slot's route with the

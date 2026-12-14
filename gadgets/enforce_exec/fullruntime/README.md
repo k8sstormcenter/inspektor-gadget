@@ -1328,6 +1328,14 @@ User-approved G025 capacity thresholds:
       incarnation, a task moved in from another bound cgroup),
       with taint_sequence, sticky and whether the cell is stamped for this
       incarnation (0 ok, 2 no such ACTIVE route, 5 auth, -1 invariant).
+      It copies only this incarnation's cell. An ACTIVE route of the
+      incarnation with a foreign cell is the invariant fault (-1), never
+      history: the first publication stamps the cell (`se_k3_reset_locked`)
+      under the route lock in the commit that makes the route ACTIVE, and
+      only `se_route_open_locked` (FREE → PREPARING) gives a slot a new
+      incarnation. A reply that is not stamped is refused in userspace as
+      `ErrSharedClassChangeUnstamped` (history unknown; it does not wrap
+      `ErrSharedClassChangeTainted`).
     - Commit (`se_k3_tainted_locked`, Audit → Strict only): refuses (10) a
       missing cell, a cell of another incarnation (also a route adopted by
       objects that predate the cell), sticky != 0, or a taint_sequence
@@ -1467,7 +1475,10 @@ User-approved G025 capacity thresholds:
     refuses if anything tainted the route after the census. Either
     refusal is `ErrSharedClassChangeTainted`. `errors.As` with
     `*SharedClassChangeTaintedError` gives the slot, the census and
-    whether the kernel commit refused (`Kernel`). It is not retryable
+    whether the kernel commit refused (`Kernel`). A census that cannot read
+    the route's own cell is not a refusal for history: it is an invariant
+    fault or `ErrSharedClassChangeUnstamped`, never
+    `ErrSharedClassChangeTainted`. It is not retryable
     while the history lasts: sticky for the container's life, a task
     taint for the task's. Nothing is committed and the last-good Audit
     route stays. A busy route is handled as for Strict → Audit, except

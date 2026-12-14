@@ -101,6 +101,13 @@ func TestK3SourcePins(t *testing.T) {
 		"child inherits the parent's word":          {inherit, "born->k3_taint = SE_K3_TASK_TAINTED;", 1},
 		"commit checks the cell":                    {product, "return se_k3_tainted_locked(k3, route->incarnation, r->taint_sequence);", 1},
 		"first publication resets the cell":         {product, "se_k3_reset_locked(k3, route->incarnation,\n\t\t\t\t   (__u32)r->init_mntns);", 1},
+		// SUB-10616: a census copies only this incarnation's cell, and a
+		// foreign cell on an ACTIVE route is the invariant fault (unknown,
+		// never tainted); the first publication stamps the cell in the
+		// commit that makes the route ACTIVE (pin above).
+		"census reads only its own cell":            {product, "if (stamped) {\n\t\t\tsequence = k3->taint_sequence;\n\t\t\tsticky = k3->sticky;\n\t\t}", 1},
+		"census faults on a foreign cell":           {product, "\tif (!stamped)\n\t\treturn OPAQUE_REAL_CMD_INVARIANT;", 1},
+		"first publication stamps on ACTIVE":        {product, "se_route_commit_publish_locked(route, b, real_owner_record(record));\n\tif (first) {\n\t\troute->adopting = 1;\n\t\troute->adopting_faults = 0;\n\t\t/* K3: a new incarnation starts with no taint history. */\n\t\tse_k3_reset_locked(k3, route->incarnation,", 1},
 		"census command":                            {product, "SEC(\"syscall.s\")\nint opaque_real_route_census(struct opaque_real_route_census_request *r)", 1},
 		"census counts a foreign charge unreadable": {product, "if (!meta || !payload || meta->locator != locator ||\n\t\t    meta->account_slot != slot ||\n\t\t    meta->account_incarnation != incarnation) {\n\t\t\tunreadable++;", 1},
 	} {
