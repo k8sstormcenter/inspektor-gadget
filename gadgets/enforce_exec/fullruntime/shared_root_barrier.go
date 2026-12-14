@@ -5,8 +5,10 @@ package fullruntime
 
 import (
 	"fmt"
+	"runtime"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/common/rootbarrier"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
@@ -65,11 +67,15 @@ func sharedRootBarrierHooks(receipts map[string]*operators.NativeAttachment) ([]
 // sees real operations denied. Any failure is node NotReady
 // (ErrSharedNodeNotReady): the node never starts. After start, the link of
 // each rb_* program is a pinned attach receipt, checked on every Ready like
-// the others (sharedLiveHealth.checks).
+// the others (sharedLiveHealth.checks). It then proves the K3 setns target
+// stash runs (proveSharedMntnsStash).
 func verifySharedRootBarrier(gc operators.GadgetContext, receipts map[string]*operators.NativeAttachment) error {
 	hooks, err := sharedRootBarrierHooks(receipts)
 	if err == nil {
 		err = rootbarrier.Verify(gc, hooks)
+	}
+	if err == nil {
+		err = proveSharedMntnsStash(receipts)
 	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrSharedNodeNotReady, err)
@@ -104,4 +110,84 @@ func borrowSharedRootBarrierFaults(gc operators.GadgetContext) (sharedRootBarrie
 		}
 		return total, nil
 	}, nil
+}
+
+// sharedMntnsPrograms are the K3 setns target stash: the fentry and fexit of
+// mntns_install, which the root barrier's capable hook reads (README, "Root
+// barrier"). mntns_install runs only on a mount namespace setns, never
+// during a fork, exec and exit, so the attach canary does not wait for them
+// (runSharedAttachCanary): proveSharedMntnsStash does, at the barrier's
+// start check.
+var sharedMntnsPrograms = map[string]bool{
+	"real_owner_mntns_enter": true,
+	"real_owner_mntns_exit":  true,
+}
+
+// sharedMntnsProbe makes one setns into this process's own mount namespace
+// on a thread of its own that exits after it (locked, never unlocked). The
+// thread shares its fs with the other threads, so the kernel refuses the
+// setns inside mntns_install (EINVAL): both stash programs run and nothing
+// changes. The agent's cgroup has no route, so the barrier allows it.
+// A variable for tests.
+var sharedMntnsProbe = func() error {
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		fd, err := unix.Open("/proc/self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err == nil {
+			_ = unix.Setns(fd, unix.CLONE_NEWNS)
+			_ = unix.Close(fd)
+		}
+		done <- err
+	}()
+	return <-done
+}
+
+// proveSharedMntnsStash requires that both stash programs' run counts
+// increase across sharedMntnsProbe (BPF run statistics enabled for its own
+// duration). A program that never ran is node NotReady, like a silent hook
+// of the attach canary.
+func proveSharedMntnsStash(receipts map[string]*operators.NativeAttachment) error {
+	stats, err := ebpf.EnableStats(uint32(unix.BPF_STATS_RUN_TIME))
+	if err != nil {
+		return fmt.Errorf("setns target stash: BPF run statistics: %w", err)
+	}
+	defer stats.Close()
+	runs := func() (map[string]uint64, error) {
+		out := map[string]uint64{}
+		for name := range sharedMntnsPrograms {
+			r := receipts[name]
+			if r == nil {
+				return nil, fmt.Errorf("setns target stash: no attach receipt for %s", name)
+			}
+			p, err := ebpf.NewProgramFromID(ebpf.ProgramID(r.ProgramID))
+			if err != nil {
+				return nil, fmt.Errorf("setns target stash: program %s: %w", name, err)
+			}
+			st, err := p.Stats()
+			p.Close()
+			if err != nil {
+				return nil, fmt.Errorf("setns target stash: program %s: %w", name, err)
+			}
+			out[name] = st.RunCount
+		}
+		return out, nil
+	}
+	before, err := runs()
+	if err != nil {
+		return err
+	}
+	if err := sharedMntnsProbe(); err != nil {
+		return fmt.Errorf("setns target stash: probe: %w", err)
+	}
+	after, err := runs()
+	if err != nil {
+		return err
+	}
+	for name := range sharedMntnsPrograms {
+		if after[name] <= before[name] {
+			return fmt.Errorf("setns target stash: %s (mntns_install) attached but never ran during a setns", name)
+		}
+	}
+	return nil
 }

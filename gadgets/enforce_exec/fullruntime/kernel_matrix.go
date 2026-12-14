@@ -254,16 +254,60 @@ type sharedProductKernelProbe struct {
 	lsm       func() (string, error)
 	ftrace    func() (string, error)
 	tainted   func() (string, error)
+	// traceTargets checks the kernel BTF for the functions the product's
+	// fentry/fexit programs attach to (kernelTraceTargets).
+	traceTargets func() error
 }
 
 var sharedProductKernelProbes = sharedProductKernelProbe{
-	arch:      func() string { return runtime.GOARCH },
-	btfDigest: kernelBTFDigest,
-	release:   kernelRelease,
-	buildID:   kernelBuildID,
-	lsm:       func() (string, error) { return readKernelLSM(kernelLSMRoots()) },
-	ftrace:    func() (string, error) { return readProcSys("/proc/sys/kernel/ftrace_enabled") },
-	tainted:   func() (string, error) { return readProcSys("/proc/sys/kernel/tainted") },
+	arch:         func() string { return runtime.GOARCH },
+	btfDigest:    kernelBTFDigest,
+	release:      kernelRelease,
+	buildID:      kernelBuildID,
+	lsm:          func() (string, error) { return readKernelLSM(kernelLSMRoots()) },
+	ftrace:       func() (string, error) { return readProcSys("/proc/sys/kernel/ftrace_enabled") },
+	tainted:      func() (string, error) { return readProcSys("/proc/sys/kernel/tainted") },
+	traceTargets: kernelTraceTargets,
+}
+
+// kernelTraceTargets requires the kernel BTF FUNC
+// mntns_install(struct nsset *, struct ns_common *) returning int: the
+// target of the K3 setns stash's fentry and fexit (real_owner_mntns_enter,
+// real_owner_mntns_exit). It is the install operation of
+// mntns_operations, so it is address-taken and keeps its symbol on every
+// kernel; a kernel whose BTF lacks it (or changed it) cannot load the
+// product object.
+func kernelTraceTargets() error {
+	spec, err := btf.LoadKernelSpec()
+	if err != nil {
+		return fmt.Errorf("kernel BTF: %w", err)
+	}
+	return checkTraceTargets(spec)
+}
+
+func checkTraceTargets(spec *btf.Spec) error {
+	var fn *btf.Func
+	if err := spec.TypeByName("mntns_install", &fn); err != nil {
+		return fmt.Errorf("kernel BTF has no traceable mntns_install: %w", err)
+	}
+	proto, ok := fn.Type.(*btf.FuncProto)
+	if !ok || len(proto.Params) != 2 {
+		return fmt.Errorf("kernel BTF mntns_install is not mntns_install(nsset, ns)")
+	}
+	for i, want := range []string{"nsset", "ns_common"} {
+		ptr, ok := btf.UnderlyingType(proto.Params[i].Type).(*btf.Pointer)
+		var st *btf.Struct
+		if ok {
+			st, ok = btf.UnderlyingType(ptr.Target).(*btf.Struct)
+		}
+		if !ok || st.Name != want {
+			return fmt.Errorf("kernel BTF mntns_install parameter %d is not a struct %s pointer", i, want)
+		}
+	}
+	if ret, ok := btf.UnderlyingType(proto.Return).(*btf.Int); !ok || ret.Size != 4 {
+		return fmt.Errorf("kernel BTF mntns_install does not return int")
+	}
+	return nil
 }
 
 // sharedProductKernelCheck is the product kernel gate; tests replace it.

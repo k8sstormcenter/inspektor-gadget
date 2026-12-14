@@ -43,13 +43,6 @@ const (
 
 func init() {
 	if os.Getenv(sharedCanaryEnv) == "1" {
-		// The setns target stash (mntns_install fentry and fexit) runs
-		// on a setns into this process's own mount namespace; with the
-		// fs shared by this process's threads the kernel refuses it
-		// (EINVAL) inside mntns_install, so nothing changes.
-		if fd, err := unix.Open("/proc/self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0); err == nil {
-			_ = unix.Setns(fd, unix.CLONE_NEWNS)
-		}
 		os.Exit(0)
 	}
 }
@@ -369,9 +362,10 @@ var sharedStartKernelWitness = func(gc operators.GadgetContext, receipts map[str
 // barrier's own programs (sharedRootBarrierPrograms) are not waited for:
 // their hooks do not fire during a fork, exec and exit, and the barrier
 // self-test proves them (verifySharedRootBarrier). Nor is the mapping gate's
-// mprotect program (sharedExecMapMprotect). The canary also joins its own
-// mount namespace, for the setns target stash (real_owner_mntns_enter and
-// real_owner_mntns_exit on mntns_install).
+// mprotect program (sharedExecMapMprotect), nor the setns target stash
+// (sharedMntnsPrograms): mntns_install runs on a setns, and the barrier's
+// start check proves both (proveSharedMntnsStash), so a CanaryCommand such
+// as /bin/true still starts the node.
 func runSharedAttachCanary(receipts map[string]*operators.NativeAttachment) error {
 	return runSharedAttachCanaryWith(context.Background(), receipts, nil)
 }
@@ -385,7 +379,7 @@ func runSharedAttachCanaryWith(ctx context.Context, receipts map[string]*operato
 	runs := func() (map[string]uint64, error) {
 		out := make(map[string]uint64, len(receipts))
 		for name, r := range receipts {
-			if sharedRootBarrierPrograms[name] || name == sharedExecMapMprotect {
+			if sharedRootBarrierPrograms[name] || sharedMntnsPrograms[name] || name == sharedExecMapMprotect {
 				continue
 			}
 			p, err := ebpf.NewProgramFromID(ebpf.ProgramID(r.ProgramID))

@@ -264,6 +264,39 @@ static void setns_own(void)
 }
 
 /* The Audit -> Strict commit check. */
+/* The setns target stash (shared_k3.h): a stash serves only the call that
+ * wrote it, under the fault count it was written under. */
+static void mntns_stash(void)
+{
+	struct se_k3_mntns_stash v = {};
+	__u64 faults = 0;
+	/* A clean call: 2 checks, then 0. */
+	se_k3_mntns_enter(&v, &faults, MNTNS);
+	assert(se_k3_mntns_target(&v, &faults) == MNTNS);
+	assert(se_k3_mntns_target(&v, &faults) == MNTNS);
+	assert(se_k3_mntns_target(&v, &faults) == 0);
+	se_k3_mntns_exit(&v, &faults);
+	assert(se_k3_mntns_target(&v, &faults) == 0 && faults == 0);
+	/* Review round 3: the first check refused (EPERM) and the fexit's
+	 * helper failed, leaving {own, budget 1}: a later check of another
+	 * call (a user namespace's install) must not read it. */
+	se_k3_mntns_enter(&v, &faults, MNTNS);
+	assert(se_k3_mntns_target(&v, &faults) == MNTNS);
+	se_k3_mntns_exit(0, &faults);
+	assert(faults == 1 && v.budget == 1 && v.inum == MNTNS);
+	assert(se_k3_mntns_target(&v, &faults) == 0 && v.budget == 1);
+	/* The next call's fentry failed too: the stale stash stays unread. */
+	se_k3_mntns_enter(0, &faults, MNTNS + 1);
+	assert(faults == 2 && se_k3_mntns_target(&v, &faults) == 0);
+	/* A failure anywhere between this call's fentry and its check:
+	 * sticky (never a wrong target). */
+	se_k3_mntns_enter(&v, &faults, MNTNS);
+	faults++;
+	assert(se_k3_mntns_target(&v, &faults) == 0);
+	/* No stash. */
+	assert(se_k3_mntns_target(0, &faults) == 0);
+}
+
 static void commit_check(void)
 {
 	reset();
@@ -306,6 +339,7 @@ int main(int argc, char **argv)
 		{ "unevaluated-birth", unevaluated_birth },
 		{ "untracked-event", untracked_event },
 		{ "setns-own", setns_own },
+		{ "mntns-stash", mntns_stash },
 		{ "commit-check", commit_check },
 	};
 	if (argc != 2)

@@ -36,6 +36,11 @@ const (
 	// KernelCheckMinRelease: the release is older than the architecture's
 	// floor (sharedProductMinRelease), or its version cannot be read.
 	KernelCheckMinRelease = "min-release"
+	// KernelCheckTraceTarget: the kernel BTF has no traceable function
+	// the product's fentry/fexit programs attach to (mntns_install, the
+	// K3 setns target), or not with the expected prototype. Without it
+	// the product object does not load, so the gate refuses up front.
+	KernelCheckTraceTarget = "trace-target"
 )
 
 // sharedProductMinRelease is the oldest kernel (major, minor) per
@@ -149,6 +154,9 @@ func admitKernelIdentity(p sharedProductKernelProbe) (KernelIdentity, error) {
 	}
 	if err := requireBPFLSM(lsm); err != nil {
 		return KernelIdentity{}, kernelCheckFailed(KernelCheckBPFLSM, err)
+	}
+	if err := p.traceTargets(); err != nil {
+		return KernelIdentity{}, kernelCheckFailed(KernelCheckTraceTarget, err)
 	}
 	if err := checkSharedProductKernelRuntime(p); err != nil {
 		return KernelIdentity{}, err

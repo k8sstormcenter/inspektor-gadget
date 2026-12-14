@@ -2818,64 +2818,77 @@ static __attribute__((noinline)) int d1_task_in_strict_cgroup(void)
  * checks; its fexit clears the stash. The fd table is never read: another
  * task sharing it can change the fd after setns took its file.
  *
- * The stash can't serve another call: the fexit is attached before the
- * fentry and detached after it (nativeattach.Rank), and a call runs the
- * trampoline image it entered with, so every call that ran the fentry runs
- * the fexit; both are attached before rb_capable and detached after it, so
- * every setns the barrier judges ran the fentry first. Task storage is the
- * current task's own: no other task reads or writes it. A capability check
- * outside mntns_install (a user namespace's install, the other namespaces
- * of a pidfd setns), a third check, a missing stash or a failed storage
- * helper reads 0: sticky. */
-struct real_owner_mntns_stash {
-	__u32 inum;
-	__u32 budget;
-};
+ * The stash serves only the call that wrote it:
+ *   - every call that ran the fentry runs the fexit, and every setns the
+ *     barrier judges ran the fentry first: the fexit is attached before
+ *     the fentry, both before rb_capable, and detached in reverse
+ *     (nativeattach.Rank); a call runs the trampoline image it entered
+ *     with;
+ *   - a storage helper can still fail (the task-storage busy lock). Every
+ *     failure of either program bumps real_owner_mntns_faults, and a stash
+ *     is read only under the fault count it was written under: one that a
+ *     failed fexit left behind, or that a failed fentry did not overwrite,
+ *     is never read again;
+ *   - the reader serves only setns(..., CLONE_NEWNS), the nstype that runs
+ *     mntns_install and no other install (ROOT_BARRIER_COVERED), within
+ *     the budget of its 2 CAP_SYS_ADMIN checks.
+ * Task storage is the current task's own: no other task reads or writes
+ * it. Anything else (a user namespace's install, a pidfd naming other
+ * namespaces, nstype 0, a third check, a missing stash) reads 0: sticky. */
 struct {
 	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, int);
-	__type(value, struct real_owner_mntns_stash);
+	__type(value, struct se_k3_mntns_stash);
 } real_owner_mntns_stashes SEC(".maps");
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} real_owner_mntns_faults SEC(".maps");
+static __always_inline __u64 *real_owner_mntns_fault_count(void)
+{
+	__u32 zero = 0;
+	return bpf_map_lookup_elem(&real_owner_mntns_faults, &zero);
+}
 SEC("fentry/mntns_install")
 int BPF_PROG(real_owner_mntns_enter, struct nsset *nsset, struct ns_common *ns)
 {
-	struct real_owner_mntns_stash *v = bpf_task_storage_get(
+	__u64 *faults = real_owner_mntns_fault_count();
+	struct se_k3_mntns_stash *v = bpf_task_storage_get(
 		&real_owner_mntns_stashes, bpf_get_current_task_btf(), 0,
 		BPF_LOCAL_STORAGE_GET_F_CREATE);
-	if (v) {
-		v->inum = BPF_CORE_READ(ns, inum);
-		v->budget = 2;
-	}
+	if (faults)
+		se_k3_mntns_enter(v, faults, BPF_CORE_READ(ns, inum));
 	return 0;
 }
 SEC("fexit/mntns_install")
 int BPF_PROG(real_owner_mntns_exit, struct nsset *nsset, struct ns_common *ns,
 	     int ret)
 {
-	struct real_owner_mntns_stash *v = bpf_task_storage_get(
+	__u64 *faults = real_owner_mntns_fault_count();
+	struct se_k3_mntns_stash *v = bpf_task_storage_get(
 		&real_owner_mntns_stashes, bpf_get_current_task_btf(), 0, 0);
-	if (v) {
-		v->inum = 0;
-		v->budget = 0;
-	}
+	if (faults)
+		se_k3_mntns_exit(v, faults);
 	return 0;
 }
 /* The stashed target of this mntns_install call, one capability check's
  * worth, or 0. noinline: only a setns pays for it. */
 static __attribute__((noinline)) __u32 real_owner_setns_target(void)
 {
-	struct real_owner_mntns_stash *v = bpf_task_storage_get(
+	__u64 *faults = real_owner_mntns_fault_count();
+	struct se_k3_mntns_stash *v = bpf_task_storage_get(
 		&real_owner_mntns_stashes, bpf_get_current_task_btf(), 0, 0);
-	if (!v || !v->budget)
-		return 0;
-	v->budget--;
-	return v->inum;
+	return faults ? se_k3_mntns_target(v, faults) : 0;
 }
 #define REAL_OWNER_SETNS_TARGET() real_owner_setns_target()
 #else
 #define REAL_OWNER_SETNS_TARGET() 0
 #endif
+/* setns: 0 for another operation, 1 for a setns, 2 for a setns with
+ * nstype CLONE_NEWNS (the only one that reads the target). */
 static __attribute__((noinline)) int real_owner_root_barrier_coverage(int setns)
 {
 	__u64 cgroup = bpf_get_current_cgroup_id();
@@ -2898,7 +2911,7 @@ static __attribute__((noinline)) int real_owner_root_barrier_coverage(int setns)
 	struct se_k3_route *k3 = real_owner_k3_lookup(slot);
 	__u64 key = (__u64)bpf_get_current_task_btf();
 	int untracked = setns && !bpf_map_lookup_elem(&se_opaque_keys, &key);
-	__u32 target = untracked ? REAL_OWNER_SETNS_TARGET() : 0;
+	__u32 target = untracked && setns == 2 ? REAL_OWNER_SETNS_TARGET() : 0;
 	int coverage = 0;
 	bpf_spin_lock(&a->lock);
 	if ((__u32)loc != a->payload_slot ||
@@ -2921,10 +2934,13 @@ static __attribute__((noinline)) int real_owner_root_barrier_coverage(int setns)
 	bpf_spin_unlock(&a->lock);
 	return coverage;
 }
-/* Expanded only in root_barrier_judge, whose parameter `op` names the
- * operation (TestK3SourcePins pins both). */
-#define ROOT_BARRIER_COVERED(task) \
-	real_owner_root_barrier_coverage(op == ROOT_BARRIER_SETNS)
+/* Expanded only in root_barrier_judge, whose parameters `op` and `arg` name
+ * the operation and, for a setns, its nstype (TestK3SourcePins pins both;
+ * 0x20000 is CLONE_NEWNS). */
+#define ROOT_BARRIER_COVERED(task)                                      \
+	real_owner_root_barrier_coverage(op != ROOT_BARRIER_SETNS ? 0 : \
+					 arg == 0x20000		  ? 2 : \
+								    1)
 /* The task_alloc body runs inline in
  * opaque_real_owner_child_source_candidate, before the product allocates
  * any state for the child. */

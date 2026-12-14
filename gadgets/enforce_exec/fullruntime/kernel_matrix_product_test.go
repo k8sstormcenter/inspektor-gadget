@@ -79,17 +79,19 @@ func TestSharedProductObjectsMatchTestdata(t *testing.T) {
 type fakeProductKernel struct {
 	arch, digest, release, buildID, lsm, ftrace, tainted             string
 	digestErr, releaseErr, buildIDErr, lsmErr, ftraceErr, taintedErr error
+	traceTargetsErr                                                  error
 }
 
 func (k *fakeProductKernel) probe() sharedProductKernelProbe {
 	return sharedProductKernelProbe{
-		arch:      func() string { return k.arch },
-		btfDigest: func() (string, error) { return k.digest, k.digestErr },
-		release:   func() (string, error) { return k.release, k.releaseErr },
-		buildID:   func() (string, error) { return k.buildID, k.buildIDErr },
-		lsm:       func() (string, error) { return k.lsm, k.lsmErr },
-		ftrace:    func() (string, error) { return k.ftrace, k.ftraceErr },
-		tainted:   func() (string, error) { return k.tainted, k.taintedErr },
+		arch:         func() string { return k.arch },
+		btfDigest:    func() (string, error) { return k.digest, k.digestErr },
+		release:      func() (string, error) { return k.release, k.releaseErr },
+		buildID:      func() (string, error) { return k.buildID, k.buildIDErr },
+		lsm:          func() (string, error) { return k.lsm, k.lsmErr },
+		ftrace:       func() (string, error) { return k.ftrace, k.ftraceErr },
+		tainted:      func() (string, error) { return k.tainted, k.taintedErr },
+		traceTargets: func() error { return k.traceTargetsErr },
 	}
 }
 
@@ -163,6 +165,9 @@ func TestSharedProductKernelGate(t *testing.T) {
 		"ftrace read error":          {func(k *fakeProductKernel) { k.ftraceErr = os.ErrPermission }, KernelCheckFtrace, "ftrace_enabled"},
 		"other arch":                 {func(k *fakeProductKernel) { k.arch = "riscv64" }, KernelCheckArch, "requires one of amd64, arm64, running on riscv64"},
 		"uname arch spelling":        {func(k *fakeProductKernel) { k.arch = "aarch64" }, KernelCheckArch, "running on aarch64"},
+		"no mntns_install": {func(k *fakeProductKernel) {
+			k.traceTargetsErr = errors.New("kernel BTF has no traceable mntns_install")
+		}, KernelCheckTraceTarget, "no traceable mntns_install"},
 	}
 	for kname, healthy := range productGateKernels() {
 		useProductKernel(t, healthy)

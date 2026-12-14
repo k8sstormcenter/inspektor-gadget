@@ -77,6 +77,7 @@ var sharedProductManifestMaps = []string{
 	"opaque_real_verdict_counters",
 	"opaque_real_verdict_events",
 	"opaque_real_work_sync",
+	"real_owner_mntns_faults",
 	"real_owner_mntns_stashes",
 	"root_barrier_counters",
 	"root_barrier_faults",

@@ -25,7 +25,7 @@ func TestK3Contract(t *testing.T) {
 	scenarios := []string{
 		"recheck", "admission-entry", "admission-fault-tracked",
 		"admission-fault-untracked", "admission-fault-fallback", "admission-fault-flip", "admission-fault-frozen", "exec-fault-moved",
-		"mapping-gate-publish-between", "mapping-gate-fault", "unevaluated-birth", "untracked-event", "setns-own", "commit-check",
+		"mapping-gate-publish-between", "mapping-gate-fault", "unevaluated-birth", "untracked-event", "setns-own", "mntns-stash", "commit-check",
 	}
 	for _, optimization := range []string{"-O0", "-O2"} {
 		t.Run(optimization, func(t *testing.T) {
@@ -156,18 +156,22 @@ func TestK3ExitTable(t *testing.T) {
 	// Only a setns of an untracked task moves the sequence: the macro
 	// expands in root_barrier_judge, whose parameter op names the
 	// operation; every other operation and every tracked task is sticky.
+	k3h := read("../full/shared_k3.h")
 	rootBarrier := []pin{
-		{verdict, "int untracked = setns && !bpf_map_lookup_elem(&se_opaque_keys, &key);\n\t__u32 target = untracked ? REAL_OWNER_SETNS_TARGET() : 0;\n\tint coverage = 0;\n\tbpf_spin_lock(&a->lock);", 1},
+		{verdict, "int untracked = setns && !bpf_map_lookup_elem(&se_opaque_keys, &key);\n\t__u32 target = untracked && setns == 2 ? REAL_OWNER_SETNS_TARGET() : 0;\n\tint coverage = 0;\n\tbpf_spin_lock(&a->lock);", 1},
 		{verdict, "se_k3_untracked_locked(\n\t\t\tk3, untracked && se_k3_setns_own_locked(\n\t\t\t\t\t\t k3, a->incarnation, target));", 1},
 		// The target is what mntns_install installs (fentry stash, 2
-		// checks' budget), cleared by its fexit; never the fd table.
+		// checks' budget), cleared by its fexit, read only under the fault
+		// count it was written under and only for setns(CLONE_NEWNS);
+		// never the fd table.
 		{verdict, "SEC(\"fentry/mntns_install\")\nint BPF_PROG(real_owner_mntns_enter, struct nsset *nsset, struct ns_common *ns)\n{", 1},
-		{verdict, "\tif (v) {\n\t\tv->inum = BPF_CORE_READ(ns, inum);\n\t\tv->budget = 2;\n\t}", 1},
+		{verdict, "\tif (faults)\n\t\tse_k3_mntns_enter(v, faults, BPF_CORE_READ(ns, inum));", 1},
 		{verdict, "SEC(\"fexit/mntns_install\")\nint BPF_PROG(real_owner_mntns_exit, struct nsset *nsset, struct ns_common *ns,\n\t     int ret)\n{", 1},
-		{verdict, "\tif (v) {\n\t\tv->inum = 0;\n\t\tv->budget = 0;\n\t}", 1},
-		{verdict, "\tif (!v || !v->budget)\n\t\treturn 0;\n\tv->budget--;\n\treturn v->inum;", 1},
+		{verdict, "\tif (faults)\n\t\tse_k3_mntns_exit(v, faults);", 1},
+		{verdict, "\treturn faults ? se_k3_mntns_target(v, faults) : 0;", 1},
+		{k3h, "\tif (!v || !v->budget || v->faults != se_k3_mntns_faults(faults))\n\t\treturn 0;\n\tv->budget--;\n\treturn v->inum;", 1},
 		{verdict, "0x6e736673", 0}, {verdict, "count.counter", 0},
-		{verdict, "#define ROOT_BARRIER_COVERED(task) \\\n\treal_owner_root_barrier_coverage(op == ROOT_BARRIER_SETNS)", 1},
+		{verdict, "#define ROOT_BARRIER_COVERED(task)                                      \\\n\treal_owner_root_barrier_coverage(op != ROOT_BARRIER_SETNS ? 0 : \\\n\t\t\t\t\t arg == 0x20000\t\t  ? 2 : \\\n\t\t\t\t\t\t\t\t    1)", 1},
 		{barrier, "root_barrier_judge(void *ctx, enum root_barrier_op op, __u64 arg)\n{\n\t// A prefixed name: the predicate expands here, in this scope. 64 bits,\n\t// so that a wide value is a fault and not truncated to \"not covered\".\n\t__u64 root_barrier_coverage_value =\n\t\tROOT_BARRIER_COVERED(bpf_get_current_task_btf());", 1},
 		{barrier, "return root_barrier_judge(ctx, ROOT_BARRIER_SETNS,", 1},
 	}

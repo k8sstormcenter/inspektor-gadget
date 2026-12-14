@@ -353,3 +353,13 @@ func waitSharedNamespaceChange(t *testing.T, pid int, ns string) {
 		}
 	}
 }
+
+// TestSharedNodeCanaryCommandAttached: a node whose attach canary is
+// /bin/true (SharedNodeConfig.CanaryCommand) starts. /bin/true never joins
+// a mount namespace, so the canary must not wait for the setns target
+// stash; the barrier's start check proves that both stash programs ran
+// (proveSharedMntnsStash). sharedM4StartWith fails the test when StartNode
+// refuses.
+func TestSharedNodeCanaryCommandAttached(t *testing.T) {
+	_ = sharedM4StartWith(t, func(c *SharedNodeConfig) { c.CanaryCommand = []string{"/bin/true"} })
+}

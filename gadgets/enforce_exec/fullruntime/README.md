@@ -223,7 +223,9 @@ livepatch (`TAINT_LIVEPATCH` clear), and a readable identity (a
 lowercase-hex vmlinux BTF sha256, a non-empty release, a lowercase-hex GNU
 build-id). On arm64 the release must also be 6.0 or newer (check
 `min-release`): arm64 BPF trampolines, which BPF LSM needs, start at 6.0.
-Anything else is refused. No kernel build list takes part in the
+The kernel BTF must have `int mntns_install(struct nsset *, struct
+ns_common *)`, the target of the K3 setns stash's fentry and fexit (check
+`trace-target`). Anything else is refused. No kernel build list takes part in the
 admission: the node reads the identity of every kernel (the BTF sha256 of
 `/sys/kernel/btf/vmlinux`, the GNU build-id from `/sys/kernel/notes` and the
 release from `uname -r`), refuses one it cannot read, and reports it (status
@@ -495,8 +497,8 @@ The product kernel gate is exported for other BPF LSM sections
   Call it at every status computation; it is never cached.
 
 Every failure is a `*KernelCheckError` whose `Check` names the failed check
-(`arch`, `btf`, `release`, `min-release`, `build-id`, `bpf-lsm`, `ftrace`,
-`livepatch`) and whose message gives the reason. A read failure is a failed check, never
+(`arch`, `btf`, `release`, `min-release`, `build-id`, `bpf-lsm`,
+`trace-target`, `ftrace`, `livepatch`) and whose message gives the reason. A read failure is a failed check, never
 a pass. If `AdmitKernel` fails, the section must not load. If
 `CheckKernelRuntime` fails, the section is NotReady and counts as
 unprotected: ftrace off stops BPF trampolines, so it is detected, not
@@ -690,10 +692,18 @@ with type 0), `mount`, `move_mount`, `umount` and the new mount API.
   then a self-test that sees real operations denied. A failure is NotReady
   (`ErrSharedNodeNotReady`): the node does not start. The attach canary does
   not wait for the seven `rb_*` programs (their hooks do not fire during a
-  fork, exec and exit); the self-test proves each of them ran. The canary
-  child joins its own mount namespace once, so the `mntns_install` fentry
-  and fexit run and are waited for (the kernel refuses that setns inside
-  `mntns_install`: the child's threads share its fs). After start,
+  fork, exec and exit); the self-test proves each of them ran. Nor does it
+  wait for the `mntns_install` fentry and fexit (so a `CanaryCommand` such
+  as `/bin/true` still starts the node): after the self-test the start
+  check makes one setns into the agent's own mount namespace on a thread
+  that exits after it, which the kernel refuses inside `mntns_install`
+  (the thread shares its fs), and requires both programs' run counts to
+  grow (`proveSharedMntnsStash`). The product kernel gate refuses a kernel
+  whose BTF has no `int mntns_install(struct nsset *, struct ns_common *)`
+  (`KernelCheckTraceTarget`): the product object cannot load there, and the
+  gate says why before any load. It is the install operation of
+  `mntns_operations` (address-taken), present on AL2023 6.1, 6.12 and 6.18
+  for x86_64 and aarch64. After start,
   each `rb_*` link is an attach receipt, checked on every `Ready`, and the
   ftrace and livepatch re-read at every `Ready` covers the barrier too.
   The start check adds preconditions to a product node: the agent needs
@@ -1358,16 +1368,26 @@ User-approved G025 capacity thresholds:
       2.40): its fentry (`real_owner_mntns_enter`) stashes the inum in the
       task's own storage with a budget of its 2 `CAP_SYS_ADMIN` checks, and
       its fexit (`real_owner_mntns_exit`) clears it
-      (`real_owner_setns_target` reads it). The fd table is never read:
-      another task sharing it can change the fd after setns took its file.
-      The stash cannot serve another call: `nativeattach.Rank` attaches the
-      fexit before the fentry and both before the barrier, and detaches in
-      reverse; a call runs the trampoline image it entered with, so every
-      call that ran the fentry runs the fexit, and every setns the barrier
-      judges ran the fentry. A setns into any other namespace (the host's,
-      another container's), into a user namespace, any check outside
-      `mntns_install` or past its budget, or a failed storage helper stays
-      sticky. The switch
+      (`real_owner_setns_target` reads it; the logic is
+      `se_k3_mntns_enter`, `se_k3_mntns_exit` and `se_k3_mntns_target` in
+      `full/shared_k3.h`). The fd table is never read: another task sharing
+      it can change the fd after setns took its file. A stash serves only
+      the call that wrote it:
+      - `nativeattach.Rank` attaches the fexit before the fentry and both
+        before the barrier, and detaches in reverse; a call runs the
+        trampoline image it entered with, so every call that ran the fentry
+        runs the fexit, and every setns the barrier judges ran the fentry;
+      - a storage helper can still fail (the task-storage busy lock). Every
+        failure of either program bumps `real_owner_mntns_faults`, and a
+        stash is read only under the fault count it was written under, so
+        a stash that a failed fexit left behind, or that a failed fentry
+        did not overwrite, is never read (a failure anywhere makes the
+        stashes of calls in flight read 0: sticky, never a wrong target);
+      - only a setns with nstype `CLONE_NEWNS` reads it (the nstype that
+        runs `mntns_install` and no other install).
+      A setns into any other namespace (the host's, another container's),
+      into a user namespace, nstype 0, a pidfd naming other namespaces, or
+      any check past the budget stays sticky. The switch
       is refused while such a task lives and allowed after the last one
       exits. Every other root barrier operation (mount, unshare, a
       namespace clone, chroot, pivot_root, a new user namespace) and every
