@@ -26,11 +26,14 @@
  *                   its cgroup only at cgroup_post_fork, after the bump,
  *                   so a census in between could not see it. Nonzero refuses Audit -> Strict for the rest of
  *                   the incarnation (the container's life). An
- *                   unevaluated birth or a root barrier setns by an
- *                   untracked task moves the sequence instead
- *                   (se_k3_untracked_locked). */
+ *                   unevaluated birth, or a root barrier setns into the
+ *                   route's own mount namespace, by an untracked task moves
+ *                   the sequence instead (se_k3_untracked_locked).
+ *   mntns           the inum of the route init's mount namespace (the
+ *                   first publication's init_mntns, which the adoption
+ *                   verifies); stamped with the incarnation. */
 struct se_k3_route {
-	__u32 incarnation, reserved;
+	__u32 incarnation, mntns;
 	__u64 taint_sequence, sticky;
 };
 _Static_assert(sizeof(struct se_k3_route) == 24, "K3 route cell wire size");
@@ -50,10 +53,11 @@ se_k3_sticky_locked(struct se_k3_route *k)
 		k->sticky++;
 }
 
-/* An unevaluated birth or a root barrier setns under Audit, route lock
- * held (the caller passes only those two events). untracked: the current
- * task has no TASK (no se_opaque_keys entry): a runtime exec entry (runc's
- * stages, the command it starts) or a task born of one. Such a task never
+/* An unevaluated birth or a root barrier setns into the route's own mount
+ * namespace (se_k3_setns_own_locked) under Audit, route lock held (the
+ * caller passes only those two events). untracked: the current task has
+ * no TASK (no se_opaque_keys entry): a runtime exec entry (runc's stages,
+ * the command it starts) or a task born of one. Such a task never
  * gains a TASK (a TASK is built only at a birth whose parent has one, or
  * by an adoption, which a first publication follows and resets this
  * cell), so the census counts it untracked, with every task it forks,
@@ -62,9 +66,12 @@ se_k3_sticky_locked(struct se_k3_route *k)
  *          cgroup_post_fork links the child, so a census after the bump
  *          counts the parent or the child; a census before it reads a
  *          sequence that moved, and the commit refuses;
- *   setns  joins an existing namespace: it changes only the caller's
- *          namespaces and root, which its untracked descendants inherit;
- *          it creates no mount and no namespace. What outlives them (a
+ *   setns  joins the container's own mount namespace, the one its tasks
+ *          already have: the joining task gets no root, mount or file it
+ *          could not reach before, so nothing it hands on (an fd passed
+ *          to a tracked task) outlives it. A setns into any other
+ *          namespace (the host's, another container's) could leave such
+ *          an fd behind and stays sticky. What else outlives the entry (a
  *          mount, unshare, chroot, pivot_root) is its own root barrier
  *          operation, which stays sticky.
  * The sequence moves. A tracked task leaves no mark the census counts:
@@ -78,15 +85,29 @@ se_k3_untracked_locked(struct se_k3_route *k, int untracked)
 		se_k3_sticky_locked(k);
 }
 
+/* A root barrier setns, route lock held: 1 when its target (target: the
+ * inum of the nsfs file setns holds, 0 when it is not provably one, see
+ * real_owner_setns_target) is the mount namespace stamped in this
+ * incarnation's cell. Any other target, an unstamped cell or a cell of
+ * another incarnation is 0: sticky. */
+static __attribute__((always_inline)) inline int
+se_k3_setns_own_locked(const struct se_k3_route *k, __u32 incarnation,
+		       __u32 target)
+{
+	return k && incarnation && k->incarnation == incarnation && k->mntns &&
+	       target == k->mntns;
+}
+
 /* A first publication's commit, route lock held: the new incarnation
- * starts with no history. Never called by a revision. */
+ * starts with no history; mntns is the request's init mount namespace.
+ * Never called by a revision. */
 static __attribute__((always_inline)) inline void
-se_k3_reset_locked(struct se_k3_route *k, __u32 incarnation)
+se_k3_reset_locked(struct se_k3_route *k, __u32 incarnation, __u32 mntns)
 {
 	if (!k)
 		return;
 	k->incarnation = incarnation;
-	k->reserved = 0;
+	k->mntns = mntns;
 	k->taint_sequence = 0;
 	k->sticky = 0;
 }

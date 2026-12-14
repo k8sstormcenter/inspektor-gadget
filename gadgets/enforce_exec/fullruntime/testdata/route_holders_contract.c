@@ -108,7 +108,7 @@ static int publish_class(__u32 record, __u32 o, __u32 cls, __u32 class_change)
 	if (!refused) {
 		se_route_commit_publish_locked(&a, &b.state, record);
 		if (first_publication)
-			se_k3_reset_locked(&k3, a.incarnation);
+			se_k3_reset_locked(&k3, a.incarnation, 4026531841U);
 	}
 	bpf_spin_unlock(&a.lock);
 	if (refused) {
@@ -493,7 +493,7 @@ static void k3_sequence_moved(void)
 {
 	first();
 	assert(k3.incarnation == a.incarnation && !k3.taint_sequence &&
-	       !k3.sticky && !k3.reserved);
+	       !k3.sticky && k3.mntns == 4026531841U);
 	assert(!publish_class(1, 1, 1, 1) && a.execution_class == 1);
 	assert(!drop(0));
 	token = k3.taint_sequence;

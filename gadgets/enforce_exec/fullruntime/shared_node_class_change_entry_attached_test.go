@@ -30,17 +30,18 @@ import (
 // environment as shared_node_class_change_live_attached_test.go; an
 // object without the untracked rule fails (sticky).
 
-// startSharedEntry starts /bin/sh -c script as runc starts an exec entry:
+// startSharedEntry starts /bin/sh -c script (with $CG the cgroup and $INIT
+// the init's pid) as runc starts an exec entry:
 // cloned into cgroup from outside (CLONE_INTO_CGROUP), in the host mount
 // namespace, with no TASK. With private, it is started outside the cgroup
 // in its own private mount namespace instead and the script moves itself
 // in (echo $$ > "$CG/cgroup.procs"): an entry whose mount operations do
 // not reach the host. Closing the returned writer ends a script that
 // reads its stdin. The returned func reads its stdout so far.
-func startSharedEntry(t *testing.T, cgroup, script string, private bool) (*exec.Cmd, io.WriteCloser, func() string) {
+func startSharedEntry(t *testing.T, cgroup string, init *sharedPipeInit, script string, private bool) (*exec.Cmd, io.WriteCloser, func() string) {
 	t.Helper()
 	cmd := exec.Command("/bin/sh", "-c", script)
-	cmd.Env = append(os.Environ(), "CG="+cgroup)
+	cmd.Env = append(os.Environ(), "CG="+cgroup, "INIT="+strconv.Itoa(init.cmd.Process.Pid))
 	if private {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Unshareflags: syscall.CLONE_NEWNS}
 	} else {
@@ -76,9 +77,10 @@ func startSharedEntry(t *testing.T, cgroup, script string, private bool) (*exec.
 }
 
 // TestSharedNodeClassChangeEntryAttached: an Audit route's exec entry
-// forks (an untracked parent: unevaluated births) and joins its own mount
-// namespace (setns CLONE_NEWNS), as runc's stages do, then keeps a child
-// alive. While it lives the census counts it untracked, sticky stays 0 and
+// forks (an untracked parent: unevaluated births) and joins the
+// container's mount namespace (setns CLONE_NEWNS into the init's, which the
+// route stamped at its first publication), as runc's stages do, then keeps
+// a child alive. While it lives the census counts it untracked, sticky stays 0 and
 // the Audit -> Strict publish is refused (tainted, last-good kept). After
 // it exits the route is eligible and the switch commits. On an object
 // without the untracked rule sticky is nonzero at the first census.
@@ -97,7 +99,7 @@ func TestSharedNodeClassChangeEntryAttached(t *testing.T) {
 		t.Fatalf("eligibility before the entry: %+v %v", before, err)
 	}
 
-	entry, in, out := startSharedEntry(t, cgroup, `nsenter --mount=/proc/self/ns/mnt /bin/sh -c '/bin/sleep 600 & echo up; read x; kill $!; wait'`, false)
+	entry, in, out := startSharedEntry(t, cgroup, init, `nsenter --target "$INIT" --mount /bin/sh -c '/bin/sleep 600 & echo up; read x; kill $!; wait'`, false)
 	var eligibility SharedClassChangeEligibility
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		eligibility, err = s.ClassChangeEligibility(e.ctx)
@@ -156,14 +158,16 @@ func TestSharedNodeClassChangeEntryAttached(t *testing.T) {
 // ineligible:
 //   - an exec entry's mount, unshare(CLONE_NEWNS) and chroot (root barrier
 //     operations other than setns);
+//   - an exec entry's setns into the host mount namespace (not the
+//     container's: it could hand a host fd to a tracked task);
 //   - a tracked task's setns into its own mount namespace;
 //   - a tracked task's unevaluated birth (a fork past the route's TASK
 //     quota: the target constructs no TASK).
 func TestSharedNodeClassChangeEntryStickyAttached(t *testing.T) {
 	var e *sharedM4Env
 	entry := func(script string) func(t *testing.T, cgroup string, init *sharedPipeInit) {
-		return func(t *testing.T, cgroup string, _ *sharedPipeInit) {
-			cmd, _, out := startSharedEntry(t, cgroup, `echo $$ > "$CG/cgroup.procs" && `+script, true)
+		return func(t *testing.T, cgroup string, init *sharedPipeInit) {
+			cmd, _, out := startSharedEntry(t, cgroup, init, `echo $$ > "$CG/cgroup.procs" && `+script, true)
 			if err := cmd.Wait(); err != nil {
 				t.Fatalf("entry %q: %v (output %q)", script, err, out())
 			}
@@ -183,6 +187,7 @@ func TestSharedNodeClassChangeEntryStickyAttached(t *testing.T) {
 		{"entry-mount", entry(`mount -t tmpfs none /mnt`)},
 		{"entry-unshare", entry(`unshare -m /bin/true`)},
 		{"entry-chroot", entry(`chroot / /bin/true`)},
+		{"entry-setns-host", entry(`nsenter --mount=/proc/1/ns/mnt /bin/true`)},
 		{"tracked-setns", tracked(`nsenter --mount=/proc/self/ns/mnt /bin/true`)},
 		// bash: dash exits on a refused fork. 1024 sleeps exceed the TASK
 		// quota of every profile; the ones past it are unevaluated.

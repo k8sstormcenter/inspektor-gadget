@@ -2806,8 +2806,42 @@ static __attribute__((noinline)) int d1_task_in_strict_cgroup(void)
  *
  * Denials are counted (root_barrier_counters), not reported as verdict
  * events. noinline: off the caller's frame. setns: the operation is a
- * setns (K3: an untracked task's setns moves the taint sequence, not
- * sticky, se_k3_untracked_locked). */
+ * setns (K3: an untracked task's setns into the route's own mount namespace
+ * moves the taint sequence, not sticky, se_k3_untracked_locked). */
+#ifdef ENFORCE_EXEC_POOL_OPAQUE_PRODUCT_PUBLISHER_CANDIDATE
+/* K3: the mount namespace a setns joins, for se_k3_setns_own_locked: the
+ * inum of the nsfs file at the syscall's fd, or 0 when that is not provably
+ * the file setns holds. setns took its file from the fd table before the
+ * capability check; with that table shared with no other task (count 1)
+ * nothing else can change the entry in between, so the entry read here is
+ * that file. A shared table, a pidfd, any other file or an unreadable
+ * field is 0 (sticky). noinline: only a setns pays for it. */
+static __attribute__((noinline)) __u32 real_owner_setns_target(void)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(task);
+	int fd = (int)PT_REGS_PARM1_CORE_SYSCALL(regs);
+	struct files_struct *files = BPF_CORE_READ(task, files);
+	if (fd < 0 || !files || BPF_CORE_READ(files, count.counter) != 1)
+		return 0;
+	struct fdtable *fdt = BPF_CORE_READ(files, fdt);
+	if (!fdt || (unsigned int)fd >= BPF_CORE_READ(fdt, max_fds))
+		return 0;
+	struct file **fds = BPF_CORE_READ(fdt, fd);
+	struct file *file = 0;
+	if (!fds || bpf_probe_read_kernel(&file, sizeof(file), &fds[fd]) ||
+	    !file)
+		return 0;
+	/* NSFS_MAGIC: an nsfs inode's number is its namespace's inum. */
+	if (BPF_CORE_READ(file, f_inode, i_sb, s_magic) != 0x6e736673)
+		return 0;
+	unsigned long ino = BPF_CORE_READ(file, f_inode, i_ino);
+	return ino == (__u32)ino ? (__u32)ino : 0;
+}
+#define REAL_OWNER_SETNS_TARGET() real_owner_setns_target()
+#else
+#define REAL_OWNER_SETNS_TARGET() 0
+#endif
 static __attribute__((noinline)) int real_owner_root_barrier_coverage(int setns)
 {
 	__u64 cgroup = bpf_get_current_cgroup_id();
@@ -2830,6 +2864,7 @@ static __attribute__((noinline)) int real_owner_root_barrier_coverage(int setns)
 	struct se_k3_route *k3 = real_owner_k3_lookup(slot);
 	__u64 key = (__u64)bpf_get_current_task_btf();
 	int untracked = setns && !bpf_map_lookup_elem(&se_opaque_keys, &key);
+	__u32 target = untracked ? REAL_OWNER_SETNS_TARGET() : 0;
 	int coverage = 0;
 	bpf_spin_lock(&a->lock);
 	if ((__u32)loc != a->payload_slot ||
@@ -2844,8 +2879,11 @@ static __attribute__((noinline)) int real_owner_root_barrier_coverage(int setns)
 		/* Live mode switch K3: the barrier judges only an operation it
 		 * would deny, so an Audit route here is a root or mount
 		 * operation Strict refuses: sticky history (shared_k3.h),
-		 * the sequence for an untracked task's setns. */
-		se_k3_untracked_locked(k3, untracked);
+		 * the sequence for an untracked task's setns into the
+		 * route's own mount namespace. */
+		se_k3_untracked_locked(
+			k3, untracked && se_k3_setns_own_locked(
+						 k3, a->incarnation, target));
 	bpf_spin_unlock(&a->lock);
 	return coverage;
 }

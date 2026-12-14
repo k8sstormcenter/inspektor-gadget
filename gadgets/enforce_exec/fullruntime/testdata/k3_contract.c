@@ -18,14 +18,15 @@
 #define INC 9
 #define AUDIT 1
 #define STRICT 2
+#define MNTNS 4026532001U
 
 static struct se_k3_route k;
 
 static void reset(void)
 {
 	memset(&k, 0xa5, sizeof(k));
-	se_k3_reset_locked(&k, INC);
-	assert(k.incarnation == INC && !k.reserved && !k.taint_sequence &&
+	se_k3_reset_locked(&k, INC, MNTNS);
+	assert(k.incarnation == INC && k.mntns == MNTNS && !k.taint_sequence &&
 	       !k.sticky);
 }
 
@@ -238,6 +239,30 @@ static void untracked_event(void)
 	se_k3_untracked_locked(0, 0);
 }
 
+/* A setns counts as the entry's own only into the mount namespace stamped
+ * in this incarnation's cell: the host's or another container's (any other
+ * inum), an unprovable target (0), an unstamped cell or another
+ * incarnation is sticky. */
+static void setns_own(void)
+{
+	reset();
+	assert(se_k3_setns_own_locked(&k, INC, MNTNS));
+	assert(!se_k3_setns_own_locked(&k, INC, MNTNS + 1));
+	assert(!se_k3_setns_own_locked(&k, INC, 0));
+	assert(!se_k3_setns_own_locked(&k, INC + 1, MNTNS));
+	assert(!se_k3_setns_own_locked(&k, 0, MNTNS));
+	assert(!se_k3_setns_own_locked(0, INC, MNTNS));
+	/* The barrier's decision: only an untracked setns into its own
+	 * namespace moves the sequence. */
+	se_k3_untracked_locked(&k,
+			       1 && se_k3_setns_own_locked(&k, INC, MNTNS + 1));
+	assert(k.sticky == 1 && !k.taint_sequence);
+	se_k3_untracked_locked(&k, 1 && se_k3_setns_own_locked(&k, INC, MNTNS));
+	assert(k.sticky == 1 && k.taint_sequence == 1);
+	se_k3_reset_locked(&k, INC, 0);
+	assert(!se_k3_setns_own_locked(&k, INC, 0));
+}
+
 /* The Audit -> Strict commit check. */
 static void commit_check(void)
 {
@@ -252,13 +277,13 @@ static void commit_check(void)
 	se_k3_sticky_locked(&k);
 	assert(se_k3_tainted_locked(&k, INC, 1));
 	/* Only a first publication clears the history. */
-	se_k3_reset_locked(&k, INC + 1);
+	se_k3_reset_locked(&k, INC + 1, MNTNS);
 	assert(!se_k3_tainted_locked(&k, INC + 1, 0));
 	assert(se_k3_tainted_locked(&k, INC, 0));
 	/* Null cells are safe. */
 	se_k3_taint_locked(0);
 	se_k3_sticky_locked(0);
-	se_k3_reset_locked(0, INC);
+	se_k3_reset_locked(0, INC, MNTNS);
 }
 
 int main(int argc, char **argv)
@@ -280,6 +305,7 @@ int main(int argc, char **argv)
 		{ "mapping-gate-fault", mapping_gate_fault },
 		{ "unevaluated-birth", unevaluated_birth },
 		{ "untracked-event", untracked_event },
+		{ "setns-own", setns_own },
 		{ "commit-check", commit_check },
 	};
 	if (argc != 2)

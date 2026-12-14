@@ -25,7 +25,7 @@ func TestK3Contract(t *testing.T) {
 	scenarios := []string{
 		"recheck", "admission-entry", "admission-fault-tracked",
 		"admission-fault-untracked", "admission-fault-fallback", "admission-fault-flip", "admission-fault-frozen", "exec-fault-moved",
-		"mapping-gate-publish-between", "mapping-gate-fault", "unevaluated-birth", "untracked-event", "commit-check",
+		"mapping-gate-publish-between", "mapping-gate-fault", "unevaluated-birth", "untracked-event", "setns-own", "commit-check",
 	}
 	for _, optimization := range []string{"-O0", "-O2"} {
 		t.Run(optimization, func(t *testing.T) {
@@ -84,7 +84,7 @@ func TestK3SourcePins(t *testing.T) {
 		"admission runs on a fault and an owned Audit claim": {verdict, "if (r == SE_ROUTE_AUDIT_FAULT ||\n\t    (r == SE_ROUTE_OWNED && claim->execution_class == 1))", 1},
 		"unevaluated birth re-checks and bumps":              {verdict, "int d = se_k3_audit_recheck(live, live, a->execution_class, 1);\n\tif (d == SE_K3_AUDIT)\n\t\tse_k3_untracked_locked(k3, untracked);\n\tbpf_spin_unlock(&a->lock);\n\treturn d == SE_K3_DENY;", 1},
 		"target denies an unevaluated Strict birth":          {verdict, "if (SE_SETTLE_RESULT(result) && real_owner_k3_unevaluated_birth()) {", 1},
-		"root barrier Audit is sticky":                       {verdict, "operation Strict refuses: sticky history (shared_k3.h),\n\t\t * the sequence for an untracked task's setns. */\n\t\tse_k3_untracked_locked(k3, untracked);", 1},
+		"root barrier Audit is sticky":                       {verdict, "operation Strict refuses: sticky history (shared_k3.h),\n\t\t * the sequence for an untracked task's setns into the\n\t\t * route's own mount namespace. */", 1},
 		"frozen Audit under Strict is sticky":                {verdict, "#define SE_CAP_K3_FROZEN_AUDIT_UNDER_STRICT_LOCKED(a, k3) \\\n\tse_k3_sticky_locked(k3)", 1},
 		"mapping gate re-checks and bumps":                   {gate, "int r = se_k3_audit_recheck(live && a->incarnation == incarnation, live,\n\t\t\t\t    a->execution_class, final);\n\tif (r == SE_K3_AUDIT)\n\t\tse_k3_sticky_locked(k3);", 1},
 		"mapping gate faults never deny":                     {gate, "if (!c)\n\t\treturn se_k3_gate_fault(final);", 1},
@@ -100,7 +100,7 @@ func TestK3SourcePins(t *testing.T) {
 		"terminal taints under the route lock":      {completion, "if (taint)\n\t\tse_k3_taint_locked(k3);", 1},
 		"child inherits the parent's word":          {inherit, "born->k3_taint = SE_K3_TASK_TAINTED;", 1},
 		"commit checks the cell":                    {product, "return se_k3_tainted_locked(k3, route->incarnation, r->taint_sequence);", 1},
-		"first publication resets the cell":         {product, "se_k3_reset_locked(k3, route->incarnation);", 1},
+		"first publication resets the cell":         {product, "se_k3_reset_locked(k3, route->incarnation,\n\t\t\t\t   (__u32)r->init_mntns);", 1},
 		"census command":                            {product, "SEC(\"syscall.s\")\nint opaque_real_route_census(struct opaque_real_route_census_request *r)", 1},
 		"census counts a foreign charge unreadable": {product, "if (!meta || !payload || meta->locator != locator ||\n\t\t    meta->account_slot != slot ||\n\t\t    meta->account_incarnation != incarnation) {\n\t\t\tunreadable++;", 1},
 	} {
@@ -157,8 +157,10 @@ func TestK3ExitTable(t *testing.T) {
 	// expands in root_barrier_judge, whose parameter op names the
 	// operation; every other operation and every tracked task is sticky.
 	rootBarrier := []pin{
-		{verdict, "int untracked = setns && !bpf_map_lookup_elem(&se_opaque_keys, &key);\n\tint coverage = 0;\n\tbpf_spin_lock(&a->lock);", 1},
-		{verdict, "the sequence for an untracked task's setns. */\n\t\tse_k3_untracked_locked(k3, untracked);", 1},
+		{verdict, "int untracked = setns && !bpf_map_lookup_elem(&se_opaque_keys, &key);\n\t__u32 target = untracked ? REAL_OWNER_SETNS_TARGET() : 0;\n\tint coverage = 0;\n\tbpf_spin_lock(&a->lock);", 1},
+		{verdict, "se_k3_untracked_locked(\n\t\t\tk3, untracked && se_k3_setns_own_locked(\n\t\t\t\t\t\t k3, a->incarnation, target));", 1},
+		{verdict, "if (fd < 0 || !files || BPF_CORE_READ(files, count.counter) != 1)\n\t\treturn 0;", 1},
+		{verdict, "if (BPF_CORE_READ(file, f_inode, i_sb, s_magic) != 0x6e736673)\n\t\treturn 0;", 1},
 		{verdict, "#define ROOT_BARRIER_COVERED(task) \\\n\treal_owner_root_barrier_coverage(op == ROOT_BARRIER_SETNS)", 1},
 		{barrier, "root_barrier_judge(void *ctx, enum root_barrier_op op, __u64 arg)\n{\n\t// A prefixed name: the predicate expands here, in this scope. 64 bits,\n\t// so that a wide value is a fault and not truncated to \"not covered\".\n\t__u64 root_barrier_coverage_value =\n\t\tROOT_BARRIER_COVERED(bpf_get_current_task_btf());", 1},
 		{barrier, "return root_barrier_judge(ctx, ROOT_BARRIER_SETNS,", 1},

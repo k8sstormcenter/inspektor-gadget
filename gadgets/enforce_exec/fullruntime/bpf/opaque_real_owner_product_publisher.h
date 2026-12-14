@@ -673,7 +673,8 @@ static __always_inline int real_owner_commit_locked(
 		route->adopting = 1;
 		route->adopting_faults = 0;
 		/* K3: a new incarnation starts with no taint history. */
-		se_k3_reset_locked(k3, route->incarnation);
+		se_k3_reset_locked(k3, route->incarnation,
+				   (__u32)r->init_mntns);
 	}
 	return OPAQUE_REAL_CMD_OK;
 }

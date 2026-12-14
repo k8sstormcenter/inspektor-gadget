@@ -1341,9 +1341,18 @@ User-approved G025 capacity thresholds:
       runc's stages and the command they start) never gains a TASK, and
       neither does any task it forks, so the census counts all of them
       while they live. Its unevaluated births and its root barrier setns
-      therefore move the sequence, not sticky: a fork's parent is in the
-      cgroup until `cgroup_post_fork` links the child, and a setns joins
-      an existing namespace and changes only the joining task. The switch
+      into the container's own mount namespace therefore move the
+      sequence, not sticky: a fork's parent is in the cgroup until
+      `cgroup_post_fork` links the child, and joining the namespace the
+      container's tasks already have gives the joining task no root, mount
+      or file it could not reach before, so nothing it hands on (an fd
+      passed to a tracked task) outlives it. The container's namespace is
+      the first publication's `init_mntns` (which the adoption verifies),
+      stamped in the K3 cell (`mntns`). The setns target is the nsfs file
+      at the syscall's fd, read only while the fd table is shared with no
+      other task (so it is the file setns holds; `real_owner_setns_target`).
+      A setns into any other namespace (the host's, another container's), a
+      pidfd, or a target that cannot be proven stays sticky. The switch
       is refused while such a task lives and allowed after the last one
       exits. Every other root barrier operation (mount, unshare, a
       namespace clone, chroot, pivot_root, a new user namespace) and every
@@ -1369,7 +1378,7 @@ User-approved G025 capacity thresholds:
       | `fork: source refusal` | birth admission fault, terminal fault, ENTRY, failed prepare, failed birth receipt or park | birth |
       | `fork: missing target` | the source's tail call missed | birth |
       | `fork: target failure` | the target constructed no TASK | birth |
-      | `root barrier` | chroot, pivot_root, user namespace, namespace clone, unshare or setns, mount operations | sticky where the class is read (`real_owner_root_barrier_coverage`), the sequence for a setns by an untracked task; a Strict route is covered and denies |
+      | `root barrier` | chroot, pivot_root, user namespace, namespace clone, unshare or setns, mount operations | sticky where the class is read (`real_owner_root_barrier_coverage`), the sequence for a setns by an untracked task into the route's own mount namespace (`se_k3_setns_own_locked`); a Strict route is covered and denies |
       | `mapping gate` | an executable mapping the gate denies | `em_k3_would_deny`: re-check, sticky; a Strict re-check denies (`se_k3_refuse_class`); a final pass never judges again (the Audit class decides), and both hook exits clamp a positive value to 0, because AL2023 6.12's verifier refuses an LSM exit of 1 that 6.18 proves unreachable |
 
       A terminal that fails before its commit keeps its receipt: the retry
