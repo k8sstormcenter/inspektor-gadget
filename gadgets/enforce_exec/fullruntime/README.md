@@ -1793,7 +1793,12 @@ a failed build or publication (BEGIN, the ledger reservation, the keys,
 the publish) and of a recycle runs with a context of its own, bounded by
 the same timeout. If it fails, the set stays tracked with a fault, the
 slot's next build discards it first, and health reports it (Degraded)
-until it is released. A discard derives the keys already deleted from
+until it is released, or until health retries its discard (at most every
+30 s, each bounded by the same timeout), so a one-time failure heals
+without a new build. A discard counts the keys to delete after its ABORT,
+when the kernel refuses inserts, so a build's keys that landed while a
+recycle discarded the set are deleted too; such a build fails and never
+returns the retired set. A discard derives the keys already deleted from
 the kernel's present count, never from a local tally, so a DELETE that
 ran in part before its deadline (or whose read-back failed) resumes
 where the kernel stopped. Health also reports any image descriptor in use

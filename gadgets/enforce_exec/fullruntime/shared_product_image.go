@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
 )
@@ -37,7 +38,10 @@ const (
 	sharedImageReclaim = 6
 	sharedImageInspect = 7
 
-	sharedImageKeysPerCommand      = 16
+	sharedImageKeysPerCommand = 16
+	// sharedImageRetryInterval spaces health's retries of a faulted set's
+	// discard (each bounded by sharedTeardownTimeout).
+	sharedImageRetryInterval       = 30 * time.Second
 	sharedProductImageRequestBytes = 320 // struct opaque_real_image_request
 	sharedImageBindingBytes        = 216 // struct se_binding_images
 	sharedImageWitnessBytes        = 104 // struct se_image_class_witness
@@ -185,6 +189,12 @@ type productImageSlot struct {
 	inserted, deleted int
 	deleting          bool
 	sealed            bool
+	// retired: a discard is aborting the set (under mu); it is never
+	// published or returned by a build from then on.
+	retired bool
+	// retryAt is when health may next retry the discard of a faulted set
+	// (under mu).
+	retryAt time.Time
 	// fault is a reconciliation that did not settle (still UNCERTAIN) or an
 	// exact delete that failed: the set stays charged, the node Degraded.
 	fault error
@@ -283,7 +293,7 @@ func (x *productImageIndex) sealed(slot uint32, scope uint64) (uint64, uint32) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	s := x.slots[slot]
-	if s == nil || !s.sealed || s.scope != scope || s.fault != nil {
+	if s == nil || !s.sealed || s.retired || s.scope != scope || s.fault != nil {
 		return 0, 0
 	}
 	return s.handle, s.overlayDev
@@ -326,7 +336,17 @@ func (x *productImageIndex) build(ctx context.Context, slot uint32, scope uint64
 	if err := x.fill(ctx, slot, s, layers); err != nil {
 		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.teardown(ctx, slot, s)))
 	}
-	return x.handleOf(s), layers.OverlayDev, nil
+	// A recycle discard can abort the set while it fills (its KEYS and
+	// SEAL landed first): never return a retired or forgotten set.
+	x.mu.Lock()
+	lost := x.slots[slot] != s || s.retired
+	handle := s.handle
+	x.mu.Unlock()
+	if lost {
+		err := fmt.Errorf("slot %d image set discarded while it was built", slot)
+		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.teardown(ctx, slot, s)))
+	}
+	return handle, layers.OverlayDev, nil
 }
 
 // begin picks a FREE descriptor, runs BEGIN and reserves the ledger cells.
@@ -491,6 +511,7 @@ func (x *productImageIndex) teardown(ctx context.Context, slot uint32, s *produc
 	if x.slots[slot] == nil {
 		x.slots[slot] = s
 	}
+	s.retryAt = time.Now().Add(sharedImageRetryInterval)
 	x.mu.Unlock()
 	return x.faulted(slot, s, fmt.Errorf("slot %d image set of a failed build or publication not discarded: %w", slot, err))
 }
@@ -543,9 +564,28 @@ func (x *productImageIndex) discardSet(ctx context.Context, slot uint32, s *prod
 		return fmt.Errorf("slot %d image handle %d is still referenced by %d snapshot records", slot, handle, d.References)
 	}
 	if d.Phase == sharedImageBuilding || d.Phase == sharedImageComplete {
+		x.mu.Lock()
+		s.retired = true
+		x.mu.Unlock()
 		code, err := x.command(ctx, sharedImageAbort, slot, s, 0, nil)
 		if err := sharedProductCodeError("image abort", code, err); err != nil {
 			return err
+		}
+		// The kernel refuses inserts from here on. Read the count again:
+		// a concurrent build's KEYS or SEAL may have landed after the
+		// read above (a recycle overlapping a build).
+		if state, err = x.state(slot); err != nil {
+			return err
+		}
+		if d = state.Descriptors[s.descriptor]; d.Handle != handle {
+			return fmt.Errorf("image descriptor %d of slot %d is no longer handle %d after abort", s.descriptor, slot, handle)
+		}
+		if d.PendingSequence != 0 {
+			present, err := x.settle(ctx, slot, s, sharedProductUncertain, nil)
+			if err != nil {
+				return err
+			}
+			d.Present, d.PendingSequence = present, 0
 		}
 	}
 	present := int(d.Present)
@@ -614,6 +654,33 @@ func (x *productImageIndex) faulted(slot uint32, s *productImageSlot, err error)
 	return err
 }
 
+// retryFaulted retries, once per sharedImageRetryInterval, the discard of
+// every tracked set with a fault on a quiescent slot (a teardown that
+// failed or timed out once), each bounded by sharedTeardownTimeout, so a
+// one-time failure heals without a new build of the slot. A set still
+// referenced is refused by discardSet and stays.
+func (x *productImageIndex) retryFaulted() {
+	now := time.Now()
+	type faulted struct {
+		slot uint32
+		s    *productImageSlot
+	}
+	var due []faulted
+	x.mu.Lock()
+	for slot, s := range x.slots {
+		if s.fault != nil && !now.Before(s.retryAt) && x.busy[slot] == 0 {
+			s.retryAt = now.Add(sharedImageRetryInterval)
+			due = append(due, faulted{slot, s})
+		}
+	}
+	x.mu.Unlock()
+	for _, f := range due {
+		ctx, cancel := context.WithTimeout(context.Background(), sharedTeardownTimeout)
+		_ = x.discardSet(ctx, f.slot, f.s) // success forgets it; else retried later
+		cancel()
+	}
+}
+
 // health compares every quiescent slot's kernel key cells with the ledger
 // and reports any set left uncertain or with a failed exact delete. Every
 // error is an index integrity fault: Degraded, never NotReady (G020
@@ -624,6 +691,7 @@ func (x *productImageIndex) health() error {
 	if x == nil {
 		return nil
 	}
+	x.retryFaulted()
 	var result error
 	for slot := range x.slotsMax {
 		generation, idle := x.quiescent(slot)
