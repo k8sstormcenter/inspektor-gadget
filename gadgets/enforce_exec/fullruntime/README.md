@@ -1777,12 +1777,14 @@ Every other refusal of a revision (`RETRY`, `BUSY`, `TAINTED`, a drain
 timeout, a census refusal) is a reply with no error, so BPF undid it, and
 its staged object is released at once.
 
-A stage that fails (a refused command, or a context that ended during a
-WRITE or FINALIZE) aborts its object at once with a context of its own,
-bounded by a short timeout, so the caller's ended context never leaves it
-LOADING. If the abort itself fails, the object is kept as an orphan and
+A stage that fails (a refused command, or a context that ended during
+BEGIN, a WRITE or FINALIZE) aborts its object at once with a context of
+its own, bounded by a short timeout, so the caller's ended context never
+leaves it LOADING. A BEGIN the kernel refused leaves the object FREE, and
+nothing is held. If the abort itself fails, the object is kept as an orphan and
 each later stage retries its release first: a LOADING orphan is aborted, a
-READY one retired and reclaimed. Nothing stays held for the node's life.
+READY one retired and reclaimed. No policy object stays held for the
+node's life.
 
 Refused adoptions are reported in three places, until the slot is recycled:
 `SharedBindingStatus.Adoption`, `NodeEnforcer.AdoptionReport` (the slots and

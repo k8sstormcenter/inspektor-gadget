@@ -1372,3 +1372,44 @@ func TestProductCommanderCancelledStagesNoLeak(t *testing.T) {
 		t.Fatalf("live stage after the cancelled ones: %v", err)
 	}
 }
+
+// TestProductCommanderStageCancelledDuringBegin: a BEGIN the kernel ran
+// while the caller's ctx ended leaves the object LOADING; the stage still
+// frees it. A BEGIN the kernel refused (still FREE) is not orphaned.
+func TestProductCommanderStageCancelledDuringBegin(t *testing.T) {
+	f := newSharedCommanderFixtureFor(t, sharedFloorProfile())
+	k := installSharedArenaKernel(f)
+	_, policy := sharedCompiledTestPolicy(t)
+	arena := f.fakes["opaque_real_policy_stage"].respond
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	refuse := false
+	f.fakes["opaque_real_policy_stage"].respond = func(r []byte) uint32 {
+		if binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) != sharedStageBegin {
+			return arena(r)
+		}
+		defer cancel()
+		if refuse {
+			return sharedProductRetry
+		}
+		return arena(r)
+	}
+	if _, _, err := f.cmd.stage(ctx, policy); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stage cancelled during BEGIN: %v, want context.Canceled", err)
+	}
+	f.assertNoHeldObjects(t)
+	if k.phase[0] != sharedObjectFree {
+		t.Fatalf("object 0 phase %d after the cancelled BEGIN, want FREE", k.phase[0])
+	}
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	refuse = true
+	if _, _, err := f.cmd.stage(ctx, policy); err == nil {
+		t.Fatal("refused BEGIN staged")
+	}
+	f.assertNoHeldObjects(t)
+	f.fakes["opaque_real_policy_stage"].respond = arena
+	if object, _, err := f.cmd.stage(t.Context(), policy); err != nil || object != 0 {
+		t.Fatalf("stage after the cancelled BEGIN: object %d %v, want object 0", object, err)
+	}
+}

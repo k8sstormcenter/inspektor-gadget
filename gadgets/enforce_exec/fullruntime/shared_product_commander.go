@@ -369,8 +369,19 @@ func (c *productCommander) stage(ctx context.Context, policy sharedCompiledPolic
 		code, err := c.control.run(ctx, "opaque_real_policy_stage", body)
 		return sharedProductCodeError("stage", code, err)
 	}
-	if err := run(sharedProductStageBody(sharedStageBegin, chosen, 0, cells, 0, state.Generation, attempt, nil)); err != nil {
-		return 0, 0, err
+	if code, err := c.control.run(ctx, "opaque_real_policy_stage", sharedProductStageBody(sharedStageBegin, chosen, 0, cells, 0, state.Generation, attempt, nil)); err != nil || code != sharedProductOK {
+		if err != nil {
+			// The kernel may have run BEGIN (a joined call whose ctx
+			// ended): hold the object and release it, which aborts it if
+			// LOADING and frees it if still FREE; a failure orphans it.
+			c.mu.Lock()
+			c.used[chosen] = true
+			c.mu.Unlock()
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTeardownTimeout)
+			c.discard(cleanup, chosen)
+			cancel()
+		}
+		return 0, 0, sharedProductCodeError("stage", code, err)
 	}
 	c.mu.Lock()
 	c.used[chosen] = true // held from BEGIN: a failed stage releases it below
