@@ -1420,8 +1420,11 @@ User-approved G025 capacity thresholds:
     cgroup is `ErrSharedRetryableRefusal`; a route slot that is free or
     another cgroup's is `ErrSharedRouteFree`; an image without the switch
     is `ErrSharedNativeUnavailable`. A census error comes before any
-    publish, so a revision's error also wraps
-    `ErrSharedRevisionNotCommitted`; the staged object, if any, is released.
+    publish, and the staged object, if any, is released. A revision's
+    error wraps `ErrSharedRevisionNotCommitted` only when the census had
+    read the route ACTIVE for the binding's cgroup and then failed (the
+    command, its context, its code or its reply): that route is still in
+    force. A free, foreign or not-ACTIVE route is returned without it.
   - Eligibility: `BindingSession.ClassChangeEligibility` runs the same
     census on the binding's published route and returns it, its verdict
     and the route's last class-change refusal (`ErrSharedClassChangeTainted`
@@ -1781,7 +1784,10 @@ A stage that fails (a refused command, or a context that ended during
 BEGIN, a WRITE or FINALIZE) aborts its object at once with a context of
 its own, bounded by a short timeout, so the caller's ended context never
 leaves it LOADING. A BEGIN the kernel refused leaves the object FREE, and
-nothing is held. If the abort itself fails, the object is kept as an orphan and
+nothing is held. The image index does the same for its BEGIN: the
+set is tracked by its scope from BEGIN on, so a BEGIN whose call failed
+after the kernel ran it is found and discarded at once, and never holds one
+of the slot's two descriptors. If the abort itself fails, the object is kept as an orphan and
 each later stage retries its release first: a LOADING orphan is aborted, a
 READY one retired and reclaimed. No policy object stays held for the
 node's life.

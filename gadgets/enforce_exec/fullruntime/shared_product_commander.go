@@ -146,12 +146,25 @@ const sharedProductInvariant = ^uint32(0)
 // the route back again, or its recycle releases it.
 var errSharedPublishUnknown = errors.New("publication outcome unknown")
 
-// ErrSharedRevisionNotCommitted wraps a revision's command error (a lost
-// reply, a cancelled context, a failed undo) when the route read back proves
-// the kernel did not commit it, or when it failed before any publish (a
-// publish never run, a class-change census error): the route still holds
-// the previous generation, and the staged object was released.
+// ErrSharedRevisionNotCommitted wraps a revision's error exactly when the
+// slot's previous route is still in force, at the previous generation, and
+// the staged object (if any) was released: the route read back after a lost
+// reply, a cancelled context or a failed undo proves the kernel did not
+// commit it; or the publish never reached the kernel; or a class-change
+// census failed (transport, context, code or reply) on a route it had read
+// ACTIVE for the binding's cgroup. A census that finds the route free,
+// another cgroup's or not ACTIVE (ErrSharedRouteFree,
+// ErrSharedRetryableRefusal) is returned without it.
 var ErrSharedRevisionNotCommitted = errors.New("revision not committed")
+
+// sharedCensusRevisionError is a revision's class-change census error:
+// not committed only while census saw the previous route ACTIVE.
+func sharedCensusRevisionError(slot uint32, err error) error {
+	if errors.Is(err, errSharedCensusRouteActive) {
+		return fmt.Errorf("revise slot %d: class-change census: %w: %w", slot, err, ErrSharedRevisionNotCommitted)
+	}
+	return fmt.Errorf("revise slot %d: class-change census: %w", slot, err)
+}
 
 // sharedRouteActive is SE_ROUTE_ACTIVE.
 const sharedRouteActive = 2
@@ -702,8 +715,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 			// pre-check (a tainted route stages nothing). The commit's token
 			// comes from the census right before the first publish.
 			if census, err = c.census(ctx, slot, cgroup); err != nil {
-				// Not committed: nothing is staged yet.
-				return 0, fmt.Errorf("revise slot %d: class-change census: %w: %w", slot, err, ErrSharedRevisionNotCommitted)
+				return 0, sharedCensusRevisionError(slot, err)
 			}
 			if !census.Eligible() {
 				refusal := &SharedClassChangeTaintedError{Slot: slot, Census: census}
@@ -763,7 +775,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 		if census, err = c.census(ctx, slot, cgroup); err != nil {
 			// Not committed: census only: before the first publish, or after a publish that returned RETRY/BUSY with no error.
 			c.discard(context.WithoutCancel(ctx), object)
-			return 0, fmt.Errorf("revise slot %d: class-change census: %w: %w", slot, err, ErrSharedRevisionNotCommitted)
+			return 0, sharedCensusRevisionError(slot, err)
 		}
 		if !census.Eligible() {
 			// Not committed: census only: before the first publish, or after a publish that returned RETRY/BUSY with no error.

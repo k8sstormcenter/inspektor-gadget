@@ -726,3 +726,49 @@ func TestProductCommanderClassChangeCensusErrorNotCommitted(t *testing.T) {
 		})
 	}
 }
+
+// TestProductCommanderClassChangeCensusRouteNotInForce: a census that finds
+// the route another cgroup's (ErrSharedRouteFree, the pre-check) or not
+// ACTIVE (REFUSED, the census before the publish) is not
+// ErrSharedRevisionNotCommitted: no previous route is proven in force.
+func TestProductCommanderClassChangeCensusRouteNotInForce(t *testing.T) {
+	strict := func(t *testing.T, f *sharedCommanderFixture) error {
+		_, err := f.cmd.revise(t.Context(), 0, 100, sharedClassChangeTestPolicy(t, sharedClassStrict, 1, true))
+		return err
+	}
+	t.Run("pre-check: another cgroup's route", func(t *testing.T) {
+		f := newSharedCommanderFixture(t)
+		installSharedClassChangeKernel(t, f, sharedClassAudit)
+		raw, err := f.routes.LookupBytes(uint32(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		binary.LittleEndian.PutUint64(raw[8:], 999)
+		f.routes.set(0, raw)
+		if err := strict(t, f); !errors.Is(err, ErrSharedRouteFree) || errors.Is(err, ErrSharedRevisionNotCommitted) {
+			t.Fatalf("revise: %v, want ErrSharedRouteFree without ErrSharedRevisionNotCommitted", err)
+		}
+	})
+	t.Run("before the publish: route not ACTIVE", func(t *testing.T) {
+		f := newSharedCommanderFixture(t)
+		k := installSharedClassChangeKernel(t, f, sharedClassAudit)
+		census := f.fakes[sharedClassChangeCensusCommand]
+		answer := census.respondOut
+		census.respondOut = func(r, out []byte) uint32 {
+			code := answer(r, out)
+			if k.censuses > 1 {
+				return sharedProductRefused
+			}
+			return code
+		}
+		err := strict(t, f)
+		if !errors.Is(err, ErrSharedRetryableRefusal) || errors.Is(err, ErrSharedRevisionNotCommitted) {
+			t.Fatalf("revise: %v, want ErrSharedRetryableRefusal without ErrSharedRevisionNotCommitted", err)
+		}
+		f.cmd.mu.Lock()
+		defer f.cmd.mu.Unlock()
+		if len(f.cmd.used) != 1 || len(f.cmd.staging) != 0 {
+			t.Fatalf("staged object kept: used %v staging %v", f.cmd.used, f.cmd.staging)
+		}
+	})
+}

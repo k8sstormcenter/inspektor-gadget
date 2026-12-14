@@ -766,3 +766,38 @@ func TestSharedProductConstants(t *testing.T) {
 		t.Fatalf("load epochs %#x %#x, want two distinct nonzero uint64", a, b)
 	}
 }
+
+// TestSharedProductImageBeginCancelled: a BEGIN the kernel ran while the
+// caller's ctx ended leaves a BUILDING descriptor; build discards it at
+// once, so cancelled builds never use up the slot's two descriptors, and a
+// later build seals a set.
+func TestSharedProductImageBeginCancelled(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 3)
+	for scope := range uint64(3) {
+		ctx, cancel := context.WithCancel(t.Context())
+		f.fakes[sharedImageCommand].respond = func(r []byte) uint32 {
+			code := f.kernel.command(r)
+			if binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) == sharedImageBegin {
+				cancel()
+			}
+			return code
+		}
+		if _, _, err := f.cmd.image.build(ctx, 0, 10+scope, sharedImageTestInit); !errors.Is(err, context.Canceled) {
+			t.Fatalf("build %d cancelled during BEGIN: %v, want context.Canceled", scope, err)
+		}
+		cancel()
+		f.kernel.mu.Lock()
+		descriptors := f.kernel.state[0].Descriptors
+		f.kernel.mu.Unlock()
+		f.cmd.image.mu.Lock()
+		tracked := len(f.cmd.image.slots)
+		f.cmd.image.mu.Unlock()
+		if descriptors != [2]sharedImageDescriptor{} || tracked != 0 {
+			t.Fatalf("after cancelled build %d: descriptors %+v, %d slots tracked", scope, descriptors, tracked)
+		}
+	}
+	f.fakes[sharedImageCommand].respond = f.kernel.command
+	if handle, _, err := f.cmd.image.build(t.Context(), 0, 20, sharedImageTestInit); err != nil || handle == 0 {
+		t.Fatalf("build after the cancelled ones: handle %d %v", handle, err)
+	}
+}

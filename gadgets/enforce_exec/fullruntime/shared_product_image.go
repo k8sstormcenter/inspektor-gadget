@@ -318,21 +318,34 @@ func (x *productImageIndex) begin(ctx context.Context, slot uint32, scope uint64
 		return 0, fmt.Errorf("slot %d has no FREE image descriptor", slot)
 	}
 	s := &productImageSlot{scope: scope, descriptor: index, overlayDev: overlayDev, keys: keys}
+	// Tracked from BEGIN on (handle 0 until read back): a BEGIN the kernel
+	// ran but whose call failed (ctx ended) is found by discard, by scope.
+	x.mu.Lock()
+	x.slots[slot] = s
+	x.mu.Unlock()
+	fail := func(err error) (uint64, error) {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTeardownTimeout)
+		defer cancel()
+		return 0, joinIfErr(err, x.discard(cleanup, slot))
+	}
 	code, err := x.command(ctx, sharedImageBegin, slot, s, uint32(len(keys)), nil)
-	if err := sharedProductCodeError("image begin", code, err); err != nil {
-		return 0, err
+	if err == nil && code != sharedProductOK {
+		// Refused: the kernel created nothing.
+		return 0, joinIfErr(sharedProductCodeError("image begin", code, nil), x.forget(slot, s))
+	}
+	if err != nil {
+		return fail(sharedProductCodeError("image begin", code, err))
 	}
 	after, err := x.state(slot)
 	if err != nil {
-		return 0, err
+		return fail(err)
 	}
 	d := after.Descriptors[index]
 	if d.Phase != sharedImageBuilding || d.Scope != scope || d.Handle == 0 || d.Expected != uint32(len(keys)) || d.OverlayDev != overlayDev || d.Present != 0 {
-		return 0, fmt.Errorf("image begin read back %+v", d)
+		return fail(fmt.Errorf("image begin read back %+v", d))
 	}
-	s.handle = d.Handle
 	x.mu.Lock()
-	x.slots[slot] = s
+	s.handle = d.Handle
 	x.mu.Unlock()
 	if err := x.ledger.Reserve(slot, s.handle, uint64(len(keys))); err != nil {
 		return 0, joinIfErr(err, x.discard(context.WithoutCancel(ctx), slot))
@@ -428,6 +441,13 @@ func (x *productImageIndex) discard(ctx context.Context, slot uint32) error {
 		return err
 	}
 	d := state.Descriptors[s.descriptor]
+	if s.handle == 0 && d.Phase != sharedImageFree && d.Scope == s.scope {
+		// A BEGIN that ran but was not read back (its call failed): the
+		// descriptor carries this set's scope, so the handle is its.
+		x.mu.Lock()
+		s.handle = d.Handle
+		x.mu.Unlock()
+	}
 	if d.Phase == sharedImageFree || d.Handle != s.handle {
 		// Never begun in the kernel (or reclaimed already): nothing held.
 		return x.forget(slot, s)
