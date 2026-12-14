@@ -173,12 +173,18 @@ type productImageSlot struct {
 	handle uint64
 	// discarding serializes discards of this set (a recycle and the
 	// builder's cleanup): each reads the descriptor and runs its commands
-	// whole, and deleted is read and written under it.
+	// whole, and inserted, deleting and deleted are read and written under
+	// it.
 	discarding sync.Mutex
-	// deleted counts the keys exact DELETEs removed, from the front: the
-	// keys still present are keys[deleted : deleted+present].
-	deleted int
-	sealed  bool
+	// inserted is the kernel's present count before the first DELETE
+	// (deleting: one was sent): KEYS and DELETE work on a prefix, so the
+	// keys still present are keys[deleted:inserted], and deleted is
+	// inserted minus the kernel's present count. It is derived from the
+	// kernel's count, never tallied: a DELETE that ran in part and then
+	// returned an error (its context ended) leaves no local count stale.
+	inserted, deleted int
+	deleting          bool
+	sealed            bool
 	// fault is a reconciliation that did not settle (still UNCERTAIN) or an
 	// exact delete that failed: the set stays charged, the node Degraded.
 	fault error
@@ -543,17 +549,28 @@ func (x *productImageIndex) discardSet(ctx context.Context, slot uint32, s *prod
 		}
 	}
 	present := int(d.Present)
-	if s.deleted+present > len(s.keys) {
-		return x.faulted(slot, s, fmt.Errorf("slot %d image handle %d has %d keys present after %d deletes, %d were inserted", slot, handle, present, s.deleted, len(s.keys)))
+	if !s.deleting {
+		// No DELETE sent yet: the present keys are the inserted prefix.
+		s.inserted, s.deleting = present, true
 	}
+	if s.inserted > len(s.keys) || present > s.inserted {
+		return x.faulted(slot, s, fmt.Errorf("slot %d image handle %d has %d keys present, %d were inserted of %d", slot, handle, present, s.inserted, len(s.keys)))
+	}
+	s.deleted = s.inserted - present
 	for present > 0 {
 		start := s.deleted
 		end := start + min(present, sharedImageKeysPerCommand)
 		code, err := x.command(ctx, sharedImageDelete, slot, s, 0, s.keys[start:end])
 		left, serr := x.settle(ctx, slot, s, code, err)
 		if serr != nil {
+			// Not read back: the next discard derives deleted from the
+			// kernel's count again.
 			return serr
 		}
+		// DELETE removes keys in order and stops at the first one not
+		// APPLIED: record what it removed before any error, also one
+		// whose context ended after the kernel ran part of the batch.
+		s.deleted = s.inserted - int(left)
 		if code == sharedProductRefused {
 			// An owned key is absent: the exact accounting is broken.
 			return x.faulted(slot, s, fmt.Errorf("slot %d image handle %d: a present key was not deleted", slot, handle))
@@ -567,11 +584,6 @@ func (x *productImageIndex) discardSet(ctx context.Context, slot uint32, s *prod
 		if int(left) >= present {
 			return fmt.Errorf("image delete made no progress (%d present)", left)
 		}
-		// DELETE removes keys in order and stops at the first one not
-		// APPLIED: the removed ones are the front of this run.
-		x.mu.Lock()
-		s.deleted += present - int(left)
-		x.mu.Unlock()
 		present = int(left)
 	}
 	code, err := x.command(ctx, sharedImageReclaim, slot, s, 0, nil)

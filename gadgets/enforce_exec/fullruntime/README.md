@@ -1793,7 +1793,10 @@ a failed build or publication (BEGIN, the ledger reservation, the keys,
 the publish) and of a recycle runs with a context of its own, bounded by
 the same timeout. If it fails, the set stays tracked with a fault, the
 slot's next build discards it first, and health reports it (Degraded)
-until it is released. Health also reports any image descriptor in use
+until it is released. A discard derives the keys already deleted from
+the kernel's present count, never from a local tally, so a DELETE that
+ran in part before its deadline (or whose read-back failed) resumes
+where the kernel stopped. Health also reports any image descriptor in use
 that no ledger entry accounts for. A recycle
 can discard the slot while its BEGIN runs: the set's handle is set once,
 by whichever of the two reads the BUILDING descriptor first, and the

@@ -1025,3 +1025,97 @@ func TestSharedProductImageRecycleReclaimFails(t *testing.T) {
 		t.Fatalf("health after the next publish: %v", err)
 	}
 }
+
+// TestSharedProductImageDeleteDeadline (the reviewer's reproducer): a
+// teardown DELETE that the kernel runs (16 of 17 keys) but whose call
+// returns after the teardown deadline. The next build derives what was
+// deleted from the kernel's count, deletes the last key and reuses the
+// slot.
+func TestSharedProductImageDeleteDeadline(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 17)
+	x := f.cmd.image
+	if _, _, err := x.build(t.Context(), 0, 10, sharedImageTestInit); err != nil {
+		t.Fatal(err)
+	}
+	run := x.run
+	x.run = func(ctx context.Context, name string, body []byte) (uint32, error) {
+		if binary.LittleEndian.Uint32(body[16:]) == sharedImageDelete {
+			f.fakes[sharedImageCommand].respond = func(r []byte) uint32 {
+				code := f.kernel.command(r)
+				<-ctx.Done()
+				return code
+			}
+		}
+		return run(ctx, name, body)
+	}
+	if err := x.teardownSlot(t.Context(), 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline, got %v", err)
+	}
+	x.run = run
+	f.fakes[sharedImageCommand].respond = f.kernel.command
+	f.kernel.mu.Lock()
+	present := f.kernel.state[0].Descriptors[0].Present
+	f.kernel.mu.Unlock()
+	if s := x.slots[0]; s == nil || present != 1 || s.deleted != 16 {
+		t.Fatalf("after the late DELETE: present %d, set %+v", present, s)
+	}
+	if _, _, err := x.build(t.Context(), 0, 20, sharedImageTestInit); err != nil {
+		t.Fatalf("rebuild after timeout: %v", err)
+	}
+	if err := x.health(); err != nil {
+		t.Fatalf("health after the rebuild: %v", err)
+	}
+}
+
+// failNextLookup fails the next state read once armed.
+type failNextLookup struct {
+	sharedBytesMap
+	armed atomic.Bool
+}
+
+func (m *failNextLookup) LookupBytes(k interface{}) ([]byte, error) {
+	if m.armed.CompareAndSwap(true, false) {
+		return nil, errors.New("lookup failed")
+	}
+	return m.sharedBytesMap.LookupBytes(k)
+}
+
+// TestSharedProductImageDeleteNotReadBack: a DELETE the kernel ran (16 of
+// 17 keys) returns an error, and the read-back after it fails too, so
+// nothing is recorded. The next build reconciles the batch from the
+// kernel's present count (not a local tally) and reuses the slot.
+func TestSharedProductImageDeleteNotReadBack(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 17)
+	x := f.cmd.image
+	if _, _, err := x.build(t.Context(), 0, 10, sharedImageTestInit); err != nil {
+		t.Fatal(err)
+	}
+	m := &failNextLookup{sharedBytesMap: x.bindings}
+	x.bindings = m
+	run := x.run
+	lost := errors.New("reply lost")
+	x.run = func(ctx context.Context, name string, body []byte) (uint32, error) {
+		code, err := run(ctx, name, body)
+		if binary.LittleEndian.Uint32(body[16:]) == sharedImageDelete {
+			m.armed.Store(true)
+			return code, lost
+		}
+		return code, err
+	}
+	if err := x.teardownSlot(t.Context(), 0); err == nil {
+		t.Fatal("teardown of a DELETE not read back succeeded")
+	}
+	x.run = run
+	f.kernel.mu.Lock()
+	present := f.kernel.state[0].Descriptors[0].Present
+	f.kernel.mu.Unlock()
+	if present != 1 {
+		t.Fatalf("after the DELETE: present %d", present)
+	}
+	if _, _, err := x.build(t.Context(), 0, 20, sharedImageTestInit); err != nil {
+		t.Fatalf("rebuild after the lost read-back: %v", err)
+	}
+	if err := x.health(); err != nil {
+		t.Fatalf("health after the rebuild: %v", err)
+	}
+}
