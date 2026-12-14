@@ -1312,3 +1312,90 @@ func TestSharedProductImageDiscardRefusedReferenced(t *testing.T) {
 		t.Fatalf("health: %v", err)
 	}
 }
+
+// TestSharedProductImageRecycleAbortRetryDuringBuild (the reviewer's
+// sequence): a recycle's teardown overlaps a first build (its second KEYS
+// held) and the kernel refuses the ABORT transiently (RETRY). The recycle's
+// intent wins: the set stays retired and is not faulted (the build owns
+// it), the build fails instead of returning the handle, and its own
+// teardown discards the set.
+func TestSharedProductImageRecycleAbortRetryDuringBuild(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 40)
+	x := f.cmd.image
+	run := x.run
+	keysHeld, keysGo := make(chan struct{}), make(chan struct{})
+	var nKeys, nAbort atomic.Int32
+	x.run = func(ctx context.Context, name string, body []byte) (uint32, error) {
+		switch binary.LittleEndian.Uint32(body[16:]) {
+		case sharedImageKeys:
+			if nKeys.Add(1) == 2 {
+				close(keysHeld)
+				<-keysGo
+			}
+		case sharedImageAbort:
+			if nAbort.Add(1) == 1 {
+				return sharedProductRetry, nil
+			}
+		}
+		return run(ctx, name, body)
+	}
+	built := make(chan error, 1)
+	go func() {
+		_, _, err := x.build(t.Context(), 0, 10, sharedImageTestInit)
+		built <- err
+	}()
+	<-keysHeld
+	if err := x.teardownSlot(t.Context(), 0); err == nil {
+		t.Error("teardown with a refused ABORT succeeded")
+	}
+	x.mu.Lock()
+	s := x.slots[0]
+	faulted := s != nil && s.fault != nil
+	x.mu.Unlock()
+	close(keysGo)
+	if err := <-built; err == nil {
+		t.Error("build returned a set the recycle retired")
+	}
+	x.run = run
+	if faulted {
+		t.Error("the set an in-flight build owns was faulted")
+	}
+	f.kernel.mu.Lock()
+	descriptors := f.kernel.state[0].Descriptors
+	f.kernel.mu.Unlock()
+	x.mu.Lock()
+	tracked := len(x.slots)
+	x.mu.Unlock()
+	if tracked != 0 || descriptors != [2]sharedImageDescriptor{} {
+		t.Fatalf("after the build: %d tracked, %+v", tracked, descriptors)
+	}
+	if err := x.health(); err != nil {
+		t.Fatalf("health: %v", err)
+	}
+}
+
+// TestSharedProductImageFaultedSetReferencedClears: a faulted set (its
+// teardown failed with no build running) that a publication then
+// references is owned again: the next retry finds it referenced and clears
+// the fault and retired, so health heals and sealed() returns it.
+func TestSharedProductImageFaultedSetReferencedClears(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 3)
+	x := f.cmd.image
+	s := faultImageSlot0(t, f)
+	f.kernel.mu.Lock()
+	f.kernel.state[0].Descriptors[0].References++ // the publication
+	f.kernel.mu.Unlock()
+	x.retryFaulted(t.Context())
+	x.mu.Lock()
+	fault, retired := s.fault, s.retired
+	x.mu.Unlock()
+	if fault != nil || retired {
+		t.Fatalf("referenced set after the retry: fault %v, retired %v", fault, retired)
+	}
+	if err := x.health(); err != nil {
+		t.Fatalf("health: %v", err)
+	}
+	if got, _ := x.sealed(0, 10); got != s.handle {
+		t.Fatalf("sealed handle %d, want %d", got, s.handle)
+	}
+}

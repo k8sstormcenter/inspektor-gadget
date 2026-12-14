@@ -1800,8 +1800,12 @@ until it is released. Each stage, and a retry ticker of the publisher
 (stopped and joined by its Close), retry the discard of one faulted set
 at a time, at most every 30 s per set and bounded by the same timeout, so
 a one-time failure heals without a new build; health only reads. A
-discard whose ABORT the kernel refused because a publication referenced
-the set in the meantime leaves it live: not retired, not faulted. A discard counts the keys to delete after its ABORT,
+fault means a held descriptor nobody owns. A set a publication references
+is owned: a discard that finds it referenced leaves it live (not retired,
+not faulted, a fault it had is cleared). A set an unfinished build made is
+owned by that build: a discard (a recycle) whose ABORT the kernel refuses
+does not fault it, and the build fails and discards it itself, so the
+recycle's intent wins. A discard counts the keys to delete after its ABORT,
 when the kernel refuses inserts, so a build's keys that landed while a
 recycle discarded the set are deleted too; such a build fails and never
 returns the retired set. A discard derives the keys already deleted from

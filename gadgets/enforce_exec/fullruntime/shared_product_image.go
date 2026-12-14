@@ -197,7 +197,11 @@ type productImageSlot struct {
 	// retired: a discard is aborting the set (under mu); it is never
 	// published or returned by a build from then on.
 	retired bool
-	// retryAt is when health may next retry the discard of a faulted set
+	// building: the build that made the set is still running (under mu).
+	// It owns the set: a discard that cannot retire it leaves it to that
+	// build, which sees retired and discards it itself.
+	building bool
+	// retryAt is when retryFaulted may next retry the discard of a faulted set
 	// (under mu).
 	retryAt time.Time
 	// fault is a reconciliation that did not settle (still UNCERTAIN) or an
@@ -339,7 +343,7 @@ func (x *productImageIndex) build(ctx context.Context, slot uint32, scope uint64
 		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, err)
 	}
 	if err := x.fill(ctx, slot, s, layers); err != nil {
-		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.teardown(ctx, slot, s)))
+		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.built(s).teardown(ctx, slot, s)))
 	}
 	// A recycle discard can abort the set while it fills (its KEYS and
 	// SEAL landed first): never return a retired or forgotten set.
@@ -350,15 +354,16 @@ func (x *productImageIndex) build(ctx context.Context, slot uint32, scope uint64
 	if !lost {
 		state, err := x.state(slot)
 		if err != nil {
-			return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.teardown(ctx, slot, s)))
+			return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.built(s).teardown(ctx, slot, s)))
 		}
 		d := state.Descriptors[s.descriptor]
 		lost = d.Handle != handle || d.Phase != sharedImageComplete
 	}
 	if lost {
 		err := fmt.Errorf("slot %d image set discarded while it was built", slot)
-		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.teardown(ctx, slot, s)))
+		return 0, 0, fmt.Errorf("%w: %w", ErrSharedImageIndexUnavailable, joinIfErr(err, x.built(s).teardown(ctx, slot, s)))
 	}
+	x.built(s)
 	return handle, layers.OverlayDev, nil
 }
 
@@ -382,7 +387,7 @@ func (x *productImageIndex) begin(ctx context.Context, slot uint32, scope uint64
 	if index == 2 {
 		return nil, fmt.Errorf("slot %d has no FREE image descriptor", slot)
 	}
-	s := &productImageSlot{scope: scope, descriptor: index, overlayDev: overlayDev, keys: keys}
+	s := &productImageSlot{scope: scope, descriptor: index, overlayDev: overlayDev, keys: keys, building: true}
 	// Tracked from BEGIN on (handle 0 until read back): a BEGIN the kernel
 	// ran but whose call failed (ctx ended) is found by discard, by scope.
 	// Image operations on a slot are not serialized (a recycle discards
@@ -392,6 +397,7 @@ func (x *productImageIndex) begin(ctx context.Context, slot uint32, scope uint64
 	x.slots[slot] = s
 	x.mu.Unlock()
 	fail := func(err error) (*productImageSlot, error) {
+		x.built(s)
 		return nil, joinIfErr(err, x.teardown(ctx, slot, s))
 	}
 	code, err := x.command(ctx, sharedImageBegin, slot, s, uint32(len(keys)), nil)
@@ -505,11 +511,11 @@ func (x *productImageIndex) discard(ctx context.Context, slot uint32) error {
 	return x.discardSet(ctx, slot, s)
 }
 
-// abortFailed settles retired after an ABORT that was refused or whose
-// outcome is unknown: the kernel's phase decides. A set the ABORT left
-// BUILDING or COMPLETE is not retired (a publication that referenced it
-// after the discard's first read keeps using it); a read error keeps it
-// retired (unknown).
+// abortFailed settles an ABORT that was refused or whose outcome is
+// unknown, from the kernel's descriptor: a set left BUILDING or COMPLETE
+// and referenced is a publication's (errSharedImageReferenced: live, not
+// retired, not faulted); one left unreferenced stays retired, so a build
+// still running fails and discards it (the discard's intent wins).
 func (x *productImageIndex) abortFailed(slot uint32, s *productImageSlot, handle uint64, err error) error {
 	state, rerr := x.state(slot)
 	if rerr != nil {
@@ -519,13 +525,32 @@ func (x *productImageIndex) abortFailed(slot uint32, s *productImageSlot, handle
 	if d.Handle != handle || (d.Phase != sharedImageBuilding && d.Phase != sharedImageComplete) {
 		return err
 	}
-	x.mu.Lock()
-	s.retired = false
-	x.mu.Unlock()
 	if d.References != 0 {
+		x.ownedByPublication(s)
 		return fmt.Errorf("%w: slot %d image handle %d by %d snapshot records: %w", errSharedImageReferenced, slot, handle, d.References, err)
 	}
+	// Unreferenced: the discard's intent stands (retired stays). A build
+	// still running sees it and discards the set itself; otherwise
+	// teardown faults it and the retry discards it.
 	return err
+}
+
+// ownedByPublication: a snapshot record references s, so a publication
+// owns it. It is live: not retired, and no fault (a fault means a held
+// descriptor nobody owns).
+func (x *productImageIndex) ownedByPublication(s *productImageSlot) {
+	x.mu.Lock()
+	s.retired, s.fault = false, nil
+	x.mu.Unlock()
+}
+
+// built ends the build's ownership of s (its own cleanup, or its result,
+// follows) and returns x.
+func (x *productImageIndex) built(s *productImageSlot) *productImageIndex {
+	x.mu.Lock()
+	s.building = false
+	x.mu.Unlock()
+	return x
 }
 
 // teardown discards the set s of a failed build or publication with a
@@ -545,11 +570,20 @@ func (x *productImageIndex) teardown(ctx context.Context, slot uint32, s *produc
 		return err
 	}
 	x.mu.Lock()
-	if x.slots[slot] == nil {
-		x.slots[slot] = s
+	owned := s.building
+	if !owned {
+		if x.slots[slot] == nil {
+			x.slots[slot] = s
+		}
+		s.retryAt = time.Now().Add(sharedImageRetryInterval)
 	}
-	s.retryAt = time.Now().Add(sharedImageRetryInterval)
 	x.mu.Unlock()
+	if owned {
+		// A build still running owns it: it sees retired, fails and
+		// discards it with its own teardown (which faults it if that
+		// fails).
+		return err
+	}
 	return x.faulted(slot, s, fmt.Errorf("slot %d image set of a failed build or publication not discarded: %w", slot, err))
 }
 
@@ -598,6 +632,7 @@ func (x *productImageIndex) discardSet(ctx context.Context, slot uint32, s *prod
 		d = state.Descriptors[s.descriptor]
 	}
 	if d.References != 0 {
+		x.ownedByPublication(s)
 		return fmt.Errorf("%w: slot %d image handle %d by %d snapshot records", errSharedImageReferenced, slot, handle, d.References)
 	}
 	if d.Phase == sharedImageBuilding || d.Phase == sharedImageComplete {
