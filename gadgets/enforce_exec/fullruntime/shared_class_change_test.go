@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -730,5 +731,21 @@ func TestSharedClassChangeStashRecursionMissesUnknown(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// #83 round 6: misses counted while the census command runs (two skips
+// and the host setns they let pass, all before the census reply) are
+// caught: the miss count is read after the reply.
+func TestSharedClassChangeStashMissDuringCensusUnknown(t *testing.T) {
+	f := newSharedCommanderFixture(t)
+	k := installSharedClassChangeKernel(t, f, sharedClassAudit)
+	k.census = SharedClassChangeCensus{Stamped: true, TaintSequence: 9, Iterated: 4}
+	var misses atomic.Uint64
+	f.cmd.k3Misses = func() (uint64, error) { return misses.Load(), nil }
+	k.onCensus = func(*sharedClassChangeKernel) { misses.Store(2) }
+	_, err := f.cmd.classChangeEligibility(t.Context(), 0, 100)
+	if !errors.Is(err, ErrSharedClassChangeUnstamped) || errors.Is(err, ErrSharedClassChangeTainted) {
+		t.Fatalf("a miss during the census: %v, want ErrSharedClassChangeUnstamped only", err)
 	}
 }

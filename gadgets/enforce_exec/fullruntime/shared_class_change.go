@@ -289,15 +289,6 @@ func (c *productCommander) census(ctx context.Context, slot uint32, cgroup uint6
 	if !c.classChange {
 		return SharedClassChangeCensus{}, fmt.Errorf("census: the product object has no class change: %w", ErrSharedNativeUnavailable)
 	}
-	// Before the census command: a miss that let a host setns pass as
-	// the container's own precedes that setns's capable check, so a census
-	// that reads zero here saw no stale stash read before it.
-	if c.k3Misses == nil {
-		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: no setns stash recursion reader: %w", slot, ErrSharedClassChangeUnstamped)
-	}
-	if misses, err := c.k3Misses(); err != nil || misses != 0 {
-		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: setns stash recursion misses %d (%v): %w", slot, misses, err, ErrSharedClassChangeUnstamped)
-	}
 	route, err := c.productRoute(slot)
 	if err != nil {
 		return SharedClassChangeCensus{}, err
@@ -321,6 +312,16 @@ func (c *productCommander) census(ctx context.Context, slot uint32, cgroup uint6
 	census, err := decodeSharedProductCensus(out)
 	if err == nil && !census.Stamped {
 		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: %w", slot, ErrSharedClassChangeUnstamped)
+	}
+	// After the census reply: a skip is counted before the capable check
+	// it misleads, and the counts only grow, so a zero read here proves no
+	// misread up to the reply (a read before the command would miss the
+	// ones during it).
+	if c.k3Misses == nil {
+		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: no setns stash recursion reader: %w", slot, ErrSharedClassChangeUnstamped)
+	}
+	if misses, rerr := c.k3Misses(); rerr != nil || misses != 0 {
+		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: setns stash recursion misses %d (%v): %w", slot, misses, rerr, ErrSharedClassChangeUnstamped)
 	}
 	return census, err
 }
