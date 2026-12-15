@@ -554,7 +554,7 @@ func joinIfErr(err, cleanup error) error {
 	if err == nil || cleanup == nil {
 		return err
 	}
-	return fmt.Errorf("%w (cleanup: %v)", err, cleanup)
+	return fmt.Errorf("%w (cleanup: %s)", err, cleanup.Error())
 }
 
 // discard releases the object of a failed publication; one whose release
