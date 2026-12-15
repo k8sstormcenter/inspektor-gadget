@@ -83,11 +83,19 @@ var ErrSharedClassChangeTainted = errors.New("class change from Audit to Strict 
 // incarnation, or the setns target stash lost a call (a kernel recursion
 // miss of its program, sharedSetnsStashMisses, or misses that
 // cannot be read). It does not wrap ErrSharedClassChangeTainted (no restart
-// wording) and nothing is committed. The product census never returns it:
-// the first publication stamps the cell under the route lock in the same
-// commit that makes the route ACTIVE, and the census reads the cell only
-// for an ACTIVE route of that incarnation under that lock (a foreign cell
-// there is the census's invariant fault). It is the guard of the reply.
+// wording) and nothing is committed. Two sources, kept apart:
+//   - The stamping invariant (foreign cell): a product census never reads a
+//     cell of another incarnation. The first publication stamps the cell
+//     under the route lock in the same commit that makes the route ACTIVE,
+//     and the census reads the cell only for an ACTIVE route of that
+//     incarnation under that lock. A foreign cell there is the census's
+//     invariant fault, so in a product object this branch is unreachable.
+//   - The setns stash miss (reachable): the Go caller does receive this
+//     error when sharedSetnsStashMisses has no reader, errors, or reports a
+//     nonzero count (shared_product_commander, below).
+//
+// So the stamping invariant holds in the kernel, but a Go caller can still
+// get ErrSharedClassChangeUnstamped from the miss read.
 var ErrSharedClassChangeUnstamped = errors.New("class change census: the route's K3 history is unknown")
 
 // SharedClassChangeTaintedError is ErrSharedClassChangeTainted with the

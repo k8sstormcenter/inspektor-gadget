@@ -699,9 +699,12 @@ with type 0), `mount`, `move_mount`, `umount` and the new mount API.
   as `/bin/true` still starts the node): after the self-test the start
   check makes one setns into the agent's own mount namespace on a thread
   that exits after it, which the kernel refuses inside `mntns_install`
-  (the thread shares its fs), and requires the program's run count to
-  grow (`proveSharedSetnsStash`): this kernel's setns reaches
-  `proc_ns_file` (a kernel built with LTO could inline it). The product
+  (the thread shares its fs), and requires that the program noted that
+  namespace in the thread's own entry of `real_owner_ns_stashes`
+  (`proveSharedSetnsStash`): this kernel's setns reaches
+  `proc_ns_file` (a kernel built with LTO could inline it). Before Linux
+  6.9 a pidfd cannot name a thread, so the check there is only that the
+  program's run count grew, which another task's call can also cause. The product
   kernel gate refuses a kernel whose BTF has no
   `bool proc_ns_file(const struct file *)` (`KernelCheckTraceTarget`): the
   product object cannot load there, and the gate says why before any load.

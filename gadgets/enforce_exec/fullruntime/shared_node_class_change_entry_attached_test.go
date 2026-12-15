@@ -18,7 +18,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
+
 	"github.com/inspektor-gadget/inspektor-gadget/gadgets/enforce_exec/fullpolicy"
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
 )
 
 // A runtime exec entry (kubectl exec, crictl exec) under Audit (README "Live
@@ -404,6 +408,50 @@ func waitSharedNamespaceChange(t *testing.T, pid int, ns string) {
 // refuses.
 func TestSharedNodeCanaryCommandAttached(t *testing.T) {
 	_ = sharedM4StartWith(t, func(c *SharedNodeConfig) { c.CanaryCommand = []string{"/bin/true"} })
+}
+
+// TestSharedNodeSetnsStashProofAttached: the start check credits only the
+// probe thread's own setns, not another task's. The real probe passes;
+// then a probe whose own setns fails (EPERM, or the EINVAL a real probe
+// returns too) while another thread makes a real setns that grows the
+// program's run count must still fail the check: with the probe's error, or
+// for EINVAL because the probe thread has no entry.
+func TestSharedNodeSetnsStashProofAttached(t *testing.T) {
+	e := sharedM4Start(t)
+	value, _ := e.gc.GetVar(operators.NativeAttachmentPrefix + sharedSetnsStashProgram)
+	receipt, _ := value.(*operators.NativeAttachment)
+	receipts := map[string]*operators.NativeAttachment{sharedSetnsStashProgram: receipt}
+	if err := proveSharedSetnsStash(e.gc, receipts); err != nil {
+		t.Fatalf("the real probe: %v", err)
+	}
+	value, _ = e.gc.GetVar(operators.MapPrefix + sharedSetnsStashMap)
+	stashes, _ := value.(*ebpf.Map)
+	for _, c := range []struct{ probe, want error }{
+		{unix.EPERM, unix.EPERM},
+		{unix.EINVAL, ebpf.ErrKeyNotExist},
+	} {
+		before, err := sharedProgramStats(ebpf.ProgramID(receipt.ProgramID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = proveSharedSetnsStashWith(stashes, receipts, func(fd, nstype int) error {
+			// The probe thread is locked; this goroutine runs on another:
+			// a real setns here grows the run count without the probe's.
+			done := make(chan error)
+			go func() { done <- unix.Setns(fd, nstype) }()
+			if other := <-done; !errors.Is(other, unix.EINVAL) {
+				t.Errorf("the other thread's setns: %v", other)
+			}
+			return c.probe
+		})
+		after, statsErr := sharedProgramStats(ebpf.ProgramID(receipt.ProgramID))
+		if statsErr != nil || after.RunCount <= before.RunCount {
+			t.Fatalf("premise: run count %d -> %d (%v), want it to grow", before.RunCount, after.RunCount, statsErr)
+		}
+		if !errors.Is(err, c.want) {
+			t.Fatalf("probe failed with %v while another thread ran the program: %v, want %v", c.probe, err, c.want)
+		}
+	}
 }
 
 // TestSharedNodeClassChangeEntryTokenAttached (#83 round 7): the commit
