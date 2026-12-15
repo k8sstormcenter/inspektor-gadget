@@ -55,6 +55,9 @@ type productCommander struct {
 	profile                     SharedProfile
 	random                      func() (uint64, error)
 
+	// slotMus holds one mutex per slot (slotMutex).
+	slotMus sync.Map // uint32 -> *sync.Mutex
+
 	// stageMu serializes object selection and staging: two concurrent first
 	// publications never pick the same FREE object.
 	stageMu sync.Mutex
@@ -105,6 +108,38 @@ type productCommander struct {
 	// roots (optional) is se_binding_roots: the per-binding root mismatch
 	// count of the binding status (sharedRootMismatchReporter).
 	roots sharedBytesMap
+}
+
+// slotMutex is the slot's single-writer lock: publishFirst, revise, recycle
+// and the retry of a faulted image discard hold it across all they do, so
+// one slot's image set is never changed by two of them at once.
+//
+// Lock order: the slot's mutex, then stageMu, then c.mu or the image index's
+// mu, never the reverse. retryImage, which runs under stageMu and another
+// slot's mutex, only tries it and skips a busy slot.
+func (c *productCommander) slotMutex(slot uint32) *sync.Mutex {
+	m, _ := c.slotMus.LoadOrStore(slot, &sync.Mutex{})
+	return m.(*sync.Mutex)
+}
+
+// retryImage retries the discard of one faulted image set whose retry is
+// due (each at most once per sharedImageRetryInterval, bounded by
+// sharedTeardownTimeout), so a one-time failure heals without a new build of
+// the slot. A slot whose mutex is held is skipped. It runs at each stage and
+// from the publisher's retry ticker (startImageRetry), never from health,
+// which only reads.
+func (c *productCommander) retryImage(ctx context.Context) {
+	if c.image == nil {
+		return
+	}
+	now := time.Now()
+	for _, slot := range c.image.faults(now) {
+		if mu := c.slotMutex(slot); mu.TryLock() {
+			c.image.retryFault(ctx, slot, now)
+			mu.Unlock()
+			return
+		}
+	}
 }
 
 type productSlot struct {
@@ -335,7 +370,7 @@ func (c *productCommander) stage(ctx context.Context, policy sharedCompiledPolic
 	defer c.stageMu.Unlock()
 	c.retryOrphans(ctx)
 	c.retryStale(ctx)
-	c.image.retryFaulted(ctx)
+	c.retryImage(ctx)
 	admission, err := c.profile.Validate()
 	if err != nil {
 		return 0, 0, err
@@ -581,6 +616,9 @@ func (c *productCommander) armed() error {
 }
 
 func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup uint64, policy SharedBindingPolicy, init SharedInitIdentity) (uint32, error) {
+	mu := c.slotMutex(slot)
+	mu.Lock()
+	defer mu.Unlock()
 	if err := c.armed(); err != nil {
 		return 0, err
 	}
@@ -610,11 +648,11 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 	}
 	execMap, err := sharedExecMapFlags(policy.ExecMap, policy.Source, imageHandle)
 	if err != nil {
-		return 0, joinIfErr(fmt.Errorf("publish slot %d: %w", slot, err), c.image.teardownSlot(ctx, slot))
+		return 0, joinIfErr(fmt.Errorf("publish slot %d: %w", slot, err), c.image.teardown(ctx, slot))
 	}
 	object, generation, err := c.stage(ctx, compiled)
 	if err != nil {
-		return 0, joinIfErr(err, c.image.teardownSlot(ctx, slot))
+		return 0, joinIfErr(err, c.image.teardown(ctx, slot))
 	}
 	defer c.settle(object)
 	// M4: one policy per binding, so the slot's epoch-bank cell is its own
@@ -626,7 +664,7 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 	})
 	if err != nil {
 		c.discard(context.WithoutCancel(ctx), object)
-		return 0, joinIfErr(err, c.image.teardownSlot(ctx, slot))
+		return 0, joinIfErr(err, c.image.teardown(ctx, slot))
 	}
 	code, err := c.control.runAnswered(ctx, "opaque_real_route_publish", body)
 	record := func() {
@@ -645,11 +683,11 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 		// Refused: BPF undid everything it did, the image reference
 		// included (the set is RETIRING or was never referenced): free it.
 		c.discard(context.WithoutCancel(ctx), object)
-		return code, c.image.teardownSlot(ctx, slot)
+		return code, c.image.teardown(ctx, slot)
 	case errors.Is(err, errSharedCommandNotRun):
 		// The kernel never saw the publish: nothing to read back.
 		c.discard(context.WithoutCancel(ctx), object)
-		return code, joinIfErr(err, c.image.teardownSlot(ctx, slot))
+		return code, joinIfErr(err, c.image.teardown(ctx, slot))
 	}
 	// Outcome unknown (lost reply, or an undo that failed): the route read
 	// back decides (review M2). Only this node's own scope and cgroup on a
@@ -659,7 +697,7 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 	switch {
 	case readErr == nil && route.State.Phase == 0:
 		c.discard(context.WithoutCancel(ctx), object)
-		return code, joinIfErr(err, c.image.teardownSlot(ctx, slot))
+		return code, joinIfErr(err, c.image.teardown(ctx, slot))
 	case readErr == nil && err != nil && route.State.Scope == scope && route.State.Cgroup == cgroup:
 		// Committed, then the reply was lost: record it (scope, object,
 		// identity; the epoch is the compiled one this request carried),
@@ -678,6 +716,9 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 }
 
 func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint64, policy SharedBindingPolicy) (uint32, error) {
+	mu := c.slotMutex(slot)
+	mu.Lock()
+	defer mu.Unlock()
 	if err := c.armed(); err != nil {
 		return 0, err
 	}
@@ -1221,7 +1262,13 @@ func (c *productCommander) withdraw(ctx context.Context, slot uint32, cgroup uin
 	return code, err
 }
 
+// recycle frees the slot's route. It waits for a publication or revision of
+// the slot still in flight (slotMutex), however long that one's context lets
+// it run.
 func (c *productCommander) recycle(ctx context.Context, slot uint32) (uint32, error) {
+	mu := c.slotMutex(slot)
+	mu.Lock()
+	defer mu.Unlock()
 	code, err := c.control.run(ctx, "opaque_real_route_recycle", sharedProductRecycleBody(slot))
 	if err != nil || code != sharedProductOK {
 		return code, err
@@ -1257,7 +1304,7 @@ func (c *productCommander) recycle(ctx context.Context, slot uint32) (uint32, er
 	// G020: both records are FREE, so the image set is RETIRING: exact
 	// deletes and reclaim. A failure keeps it charged (health: Degraded)
 	// and the slot's next first publication retries the discard.
-	_ = c.image.teardownSlot(ctx, slot)
+	_ = c.image.teardown(ctx, slot)
 	return code, nil
 }
 

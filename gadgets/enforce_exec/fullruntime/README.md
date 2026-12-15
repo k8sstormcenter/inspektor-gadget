@@ -1799,23 +1799,23 @@ slot's next build discards it first, and health reports it (Degraded)
 until it is released. Each stage, and a retry ticker of the publisher
 (stopped and joined by its Close), retry the discard of one faulted set
 at a time, at most every 30 s per set and bounded by the same timeout, so
-a one-time failure heals without a new build; health only reads. A
-fault means a held descriptor nobody owns. A set a publication references
-is owned: a discard that finds it referenced leaves it live (not retired,
-not faulted, a fault it had is cleared). A set an unfinished build made is
-owned by that build: a discard (a recycle) whose ABORT the kernel refuses
-does not fault it, and the build fails and discards it itself, so the
-recycle's intent wins. A discard counts the keys to delete after its ABORT,
-when the kernel refuses inserts, so a build's keys that landed while a
-recycle discarded the set are deleted too; such a build fails and never
-returns the retired set. A discard derives the keys already deleted from
-the kernel's present count, never from a local tally, so a DELETE that
-ran in part before its deadline (or whose read-back failed) resumes
-where the kernel stopped. Health also reports any image descriptor in use
-that no ledger entry accounts for. A recycle
-can discard the slot while its BEGIN runs: the set's handle is set once,
-by whichever of the two reads the BUILDING descriptor first, and the
-discards of one set run one at a time, so the second finds it FREE. If the abort itself fails, the object is kept as an orphan and
+a one-time failure heals without a new build; health only reads. A set a
+snapshot record references is a publication's: it is kept and not
+faulted. A discard derives the keys already deleted from the kernel's
+present count, never from a local tally, so a DELETE that ran in part
+before its deadline (or whose read-back failed) resumes where the kernel
+stopped. Health also reports any image descriptor in use that no ledger
+entry accounts for.
+
+**One writer per slot.** A first publication, a revision and a recycle of
+a slot each hold the slot's mutex from start to end, so they never overlap
+and one slot's image set has one writer at a time. A recycle therefore
+waits for a publication or a revision of its slot still in flight (the
+containerd lookup and the drain wait included), bounded only by that
+operation's context. The retry of a faulted set never waits: it skips a
+slot whose mutex is held and tries again later.
+
+If the abort of a failed stage itself fails, the object is kept as an orphan and
 each later stage retries its release first: a LOADING orphan is aborted, a
 READY one retired and reclaimed. No policy object stays held for the
 node's life.
