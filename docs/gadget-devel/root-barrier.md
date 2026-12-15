@@ -11,11 +11,14 @@ programs that deny these operations for a covered task:
 - `chroot` and `pivot_root`
 - a new user namespace
 - a new mount namespace: `clone`/`clone3` with `CLONE_NEWNS`, and
-  `unshare(CLONE_NEWNS)`
+  `unshare(CLONE_NEWNS)`; also the empty mount namespace of Linux 7.1
+  (`UNSHARE_EMPTY_MNTNS`, and `CLONE_EMPTY_MNTNS` in `clone3`)
 - `setns` into a mount or user namespace, or with type 0 (any namespace)
 - changes to the mount tree: `mount`, `move_mount`, `umount`, and the new
   mount API (`fsopen`, `fsconfig`, `fsmount`, `fspick`, `open_tree`,
-  `open_tree_attr`, `mount_setattr`)
+  `open_tree_attr`, `mount_setattr`), with the flags that create a mount
+  namespace too: `OPEN_TREE_NAMESPACE` (Linux 7.0) and `FSMOUNT_NAMESPACE`
+  (Linux 7.1)
 
 A 32-bit (compat) task uses other syscall numbers. For such a task, the
 barrier denies every `CAP_SYS_ADMIN` use.

@@ -672,6 +672,23 @@ root or its mount tree: `chroot`, `pivot_root`, a new user namespace, a clone
 or `unshare` with `CLONE_NEWNS`, `setns` into a mount or user namespace (or
 with type 0), `mount`, `move_mount`, `umount` and the new mount API.
 
+Newer kernels have more ways to create a mount namespace. The barrier judges
+each one, and under Audit each one leaves sticky history:
+
+- `unshare(UNSHARE_EMPTY_MNTNS)` (Linux 7.1) counts as `CLONE_NEWNS`. The same
+  value is `CLONE_PARENT_SETTID` in clone and clone3, which stays allowed.
+- `clone3(CLONE_EMPTY_MNTNS)` (Linux 7.1): the kernel adds `CLONE_NEWNS`
+  before `task_alloc`.
+- `open_tree(OPEN_TREE_NAMESPACE)` (Linux 7.0): the `CAP_SYS_ADMIN` check of
+  `open_tree`.
+- `fsmount(FSMOUNT_NAMESPACE)` (Linux 7.1): the `CAP_SYS_ADMIN` check of
+  `fsmount`.
+
+An older kernel refuses the first three with `EINVAL` before any hook runs, so
+there is no denial, event or history. `fsmount` checks `CAP_SYS_ADMIN` before
+its flags there, so the barrier judges it as any `fsmount`. `TestEmptyMntns` in
+`gadgets/common/rootbarrier/kerneltest` pins all four.
+
 The hooks that decide by syscall number (`capable`, for `unshare`, `setns`
 and the new mount API) read it as the kernel does, with
 `root_barrier_syscall_nr` returning the low 32 bits (`(int)orig_ax` on
