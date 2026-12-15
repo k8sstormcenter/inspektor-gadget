@@ -973,9 +973,9 @@ func (n *NodeEnforcer) Degraded(gc operators.GadgetContext) error {
 	return errors.Join(append(degraded, n.adoptionDegraded(), n.revisionDegraded(), n.verdictLossDegraded(), n.overlayDegraded(), n.k3MissesDegraded())...)
 }
 
-// ErrSharedSetnsStashMissed: the kernel skipped the K3 setns stash program
-// since the node started, so Audit to Strict is refused on the whole node
-// until it restarts (Degraded). Enforcement is not affected. A miss count
+// ErrSharedSetnsStashMissed means that the kernel skipped the K3 setns stash
+// program since the node started, so Audit to Strict is refused on the whole
+// node until it restarts (Degraded). Enforcement is not affected. A miss count
 // that cannot be read refuses the switch too, without this error.
 var ErrSharedSetnsStashMissed = errors.New("setns stash program skipped")
 
