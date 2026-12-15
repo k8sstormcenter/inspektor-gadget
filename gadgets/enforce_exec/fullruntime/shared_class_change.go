@@ -292,6 +292,11 @@ func (r *sharedClassRefusals) get(slot uint32, scope uint64) error {
 	return nil
 }
 
+// errSharedCensusRouteActive marks a census error after census read the
+// route ACTIVE for the binding's cgroup (the command's transport, ctx, code
+// or reply): the census changes nothing, so that route is still in force.
+var errSharedCensusRouteActive = errors.New("census failed on an ACTIVE route")
+
 // census runs opaque_real_route_census for slot's current route.
 func (c *productCommander) census(ctx context.Context, slot uint32, cgroup uint64) (SharedClassChangeCensus, error) {
 	if !c.classChange {
@@ -304,9 +309,25 @@ func (c *productCommander) census(ctx context.Context, slot uint32, cgroup uint6
 	if route.State.Phase == 0 || route.State.Incarnation == 0 || route.State.Cgroup != cgroup {
 		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d is %+v, not the binding's cgroup %d: %w", slot, route.State, cgroup, ErrSharedRouteFree)
 	}
+	// active marks a failure only when the route read again after it is
+	// still this ACTIVE route (same incarnation, cgroup and generation) and
+	// the admin thread is still running: a shutdown or a concurrent
+	// withdraw or recycle is never reported as the route still in force.
+	active := func(err error) error {
+		if route.State.Phase != sharedRouteActive || errors.Is(err, ErrControlClosed) || errors.Is(err, ErrSharedNativeUnavailable) ||
+			c.control == nil || c.control.thread == nil || c.control.thread.closed() {
+			return err
+		}
+		again, rerr := c.productRoute(slot)
+		if rerr != nil || again.State.Phase != sharedRouteActive || again.State.Incarnation != route.State.Incarnation ||
+			again.State.Cgroup != route.State.Cgroup || again.State.Generation != route.State.Generation {
+			return err
+		}
+		return fmt.Errorf("%w: %w", err, errSharedCensusRouteActive)
+	}
 	code, out, err := c.control.runOut(ctx, sharedClassChangeCensusCommand, sharedProductCensusBody(slot, route.State.Incarnation, cgroup))
 	if err != nil {
-		return SharedClassChangeCensus{}, fmt.Errorf("census: %w", err)
+		return SharedClassChangeCensus{}, active(fmt.Errorf("census: %w", err))
 	}
 	switch code {
 	case sharedProductOK:
@@ -315,16 +336,20 @@ func (c *productCommander) census(ctx context.Context, slot uint32, cgroup uint6
 		// not start: retry later.
 		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d not readable: %w", slot, ErrSharedRetryableRefusal)
 	default:
-		return SharedClassChangeCensus{}, sharedProductCodeError("census", code, nil)
+		return SharedClassChangeCensus{}, active(sharedProductCodeError("census", code, nil))
 	}
 	census, err := decodeSharedProductCensus(out)
-	if err == nil && !census.Stamped {
+	if err != nil {
+		return census, active(err)
+	}
+	if !census.Stamped {
 		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: %w", slot, ErrSharedClassChangeUnstamped)
 	}
 	// After the census reply: a skip is counted before the capable check
 	// it misleads, and the counts only grow, so a zero read here proves no
 	// misread up to the reply (a read before the command would miss the
-	// ones during it).
+	// ones during it). This read is still under the caller's slot lock, the
+	// same hold as the census and the commit.
 	if c.k3Misses == nil {
 		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: no setns stash recursion reader: %w", slot, ErrSharedClassChangeUnstamped)
 	}
@@ -335,7 +360,7 @@ func (c *productCommander) census(ctx context.Context, slot uint32, cgroup uint6
 	if misses != 0 {
 		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: setns stash recursion misses %d: %w", slot, misses, ErrSharedClassChangeUnstamped)
 	}
-	return census, err
+	return census, nil
 }
 
 // classChangeEligibility is the advisory census of slot's route with the

@@ -100,3 +100,25 @@ func TestControlSetupFailure(t *testing.T) {
 		}
 	}
 }
+
+// TestControlThreadPanicClosedBeforeResult: the terminal failure of a
+// command that panicked is published before its error is: a caller that
+// sees the error finds the thread closed (census marks only an error of a
+// running thread as a refusal of the previous route).
+func TestControlThreadPanicClosedBeforeResult(t *testing.T) {
+	w, err := startControlThread(func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := make(chan struct{})
+	w.resultSent = func() { <-checked }
+	if err := w.do(t.Context(), func() error { panic("boom") }); err == nil {
+		t.Fatal("panicking command returned no error")
+	}
+	closed := w.closed()
+	close(checked)
+	<-w.done
+	if !closed {
+		t.Fatal("thread not closed when the panic error was returned")
+	}
+}

@@ -38,6 +38,9 @@ type controlThread struct {
 	stop, done chan struct{}
 	once       sync.Once
 	failure    atomic.Pointer[controlFailure]
+	// resultSent (tests only; nil otherwise) runs on the thread after each
+	// result is sent. Set it before the first command.
+	resultSent func()
 }
 
 func safeControlCall(fn func() error) (err error, panicked bool) {
@@ -102,12 +105,17 @@ func startControlThread(setup func() error) (*controlThread, error) {
 					}
 				} else {
 					err, panicked = safeControlCall(job.run)
-				}
-				job.result <- err
-				if panicked {
-					if !isPrivate {
+					if panicked {
+						// Same: a caller that sees the panic error finds
+						// the thread closed.
 						w.failure.Store(&controlFailure{err})
 					}
+				}
+				job.result <- err
+				if w.resultSent != nil {
+					w.resultSent()
+				}
+				if panicked {
 					return
 				}
 			}
@@ -125,6 +133,19 @@ func (w *controlThread) unavailable() error {
 		return failed.err
 	}
 	return ErrControlClosed
+}
+
+// closed reports whether the thread stopped or is stopping (closed, or
+// failed): no further command runs on it.
+func (w *controlThread) closed() bool {
+	select {
+	case <-w.done:
+		return true
+	case <-w.stop:
+		return true
+	default:
+		return w.failure.Load() != nil
+	}
 }
 
 func (w *controlThread) do(ctx context.Context, fn func() error) error {

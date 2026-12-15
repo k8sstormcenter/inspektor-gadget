@@ -187,12 +187,8 @@ func TestProductCommanderRefusals(t *testing.T) {
 		t.Fatalf("%d commands ran for an uncompiled policy", n)
 	}
 	policy, _ := sharedCompiledTestPolicy(t)
-	f.fakes["opaque_real_policy_stage"].respond = func(r []byte) uint32 {
-		if binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) == sharedStageWrite {
-			return sharedProductRetry
-		}
-		return sharedProductOK
-	}
+	k := installSharedArenaKernel(f)
+	k.refuseWrite = true
 	if _, err := f.cmd.publishFirst(t.Context(), 0, 1, policy, init); err == nil {
 		t.Fatal("refused write published")
 	}
@@ -1213,5 +1209,290 @@ func TestProductCommanderRevisionRootEpochRefused(t *testing.T) {
 	defer f.cmd.mu.Unlock()
 	if cellAfter != cellBefore || f.cmd.slots[0].object != objectBefore || len(f.cmd.slots[0].stale) != 0 || len(f.cmd.used) != 1 || len(f.cmd.staging) != 0 {
 		t.Fatalf("after the refusal: cell %v (was %v), object %d (was %d), stale %v, used %v", cellAfter, cellBefore, f.cmd.slots[0].object, objectBefore, f.cmd.slots[0].stale, f.cmd.used)
+	}
+}
+
+// sharedArenaKernel models the policy-object phases of full/shared_arena.h
+// exactly: BEGIN (FREE, current generation) makes it LOADING at generation+1
+// with the request's attempt; WRITE and FINALIZE need LOADING with that
+// generation and attempt; ABORT frees a LOADING object with both; RETIRE
+// (READY) and RECLAIM (RETIRING only) need the generation. Anything else is
+// RETRY. onWrite runs before each WRITE; refuseWrite and failAbort refuse
+// every WRITE or ABORT.
+type sharedArenaKernel struct {
+	mu                     sync.Mutex
+	generation, attempt    map[uint32]uint64
+	phase                  map[uint32]uint32
+	onWrite                func()
+	refuseWrite, failAbort bool
+}
+
+func installSharedArenaKernel(f *sharedCommanderFixture) *sharedArenaKernel {
+	k := &sharedArenaKernel{generation: map[uint32]uint64{}, attempt: map[uint32]uint64{}, phase: map[uint32]uint32{}}
+	le := binary.LittleEndian
+	f.fakes["opaque_real_policy_stage"].respond = func(r []byte) uint32 {
+		b := r[sharedProductHeaderBytes:]
+		generation, attempt, op, object := le.Uint64(b), le.Uint64(b[8:]), le.Uint32(b[16:]), le.Uint32(b[20:])
+		k.mu.Lock()
+		hook := k.onWrite
+		k.mu.Unlock()
+		if op == sharedStageWrite && hook != nil {
+			hook()
+		}
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		phase := k.phase[object]
+		staged := generation == k.generation[object] && attempt == k.attempt[object]
+		next, ok := phase, false
+		switch op {
+		case sharedStageBegin:
+			ok, next = phase == sharedObjectFree && generation == k.generation[object], sharedObjectLoading
+			if ok {
+				k.generation[object]++
+				k.attempt[object] = attempt
+			}
+		case sharedStageWrite:
+			ok = phase == sharedObjectLoading && staged && !k.refuseWrite
+		case sharedStageFinalize:
+			ok, next = phase == sharedObjectLoading && staged, sharedObjectReady
+		case sharedStageAbort:
+			ok, next = (phase == sharedObjectLoading || phase == sharedObjectFree) && staged && !k.failAbort, sharedObjectFree
+		case sharedStageRetire:
+			ok, next = phase == sharedObjectReady && generation == k.generation[object], 3
+		case sharedStageReclaim:
+			ok, next = phase == 3 && generation == k.generation[object], sharedObjectFree
+		}
+		if !ok {
+			return sharedProductRetry
+		}
+		k.phase[object] = next
+		raw := make([]byte, sharedProductObjectBytes)
+		le.PutUint64(raw[8:], k.generation[object])
+		le.PutUint64(raw[16:], k.attempt[object])
+		le.PutUint32(raw[48:], next)
+		f.objects.set(object, raw)
+		return sharedProductOK
+	}
+	return k
+}
+
+// cancelledStage stages with a ctx that ends during the first WRITE (the
+// command runs, then the joined call reports the cancellation).
+func cancelledStage(t *testing.T, f *sharedCommanderFixture, k *sharedArenaKernel, policy sharedCompiledPolicy) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	k.mu.Lock()
+	k.onWrite = cancel
+	k.mu.Unlock()
+	defer func() {
+		k.mu.Lock()
+		k.onWrite = nil
+		k.mu.Unlock()
+	}()
+	if _, _, err := f.cmd.stage(ctx, policy); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stage cancelled mid-WRITE: %v, want context.Canceled", err)
+	}
+}
+
+func (f *sharedCommanderFixture) assertNoHeldObjects(t *testing.T) {
+	t.Helper()
+	f.cmd.mu.Lock()
+	defer f.cmd.mu.Unlock()
+	if len(f.cmd.used) != 0 || len(f.cmd.orphans) != 0 || len(f.cmd.staging) != 0 {
+		t.Fatalf("objects held: used %v orphans %v staging %v", f.cmd.used, f.cmd.orphans, f.cmd.staging)
+	}
+}
+
+// TestProductCommanderStageCancelledMidWrite: a stage whose ctx ends during
+// a WRITE still aborts its object (the abort does not use the ended ctx), so
+// nothing stays held and the next stage gets the same object.
+func TestProductCommanderStageCancelledMidWrite(t *testing.T) {
+	f := newSharedCommanderFixtureFor(t, sharedFloorProfile())
+	k := installSharedArenaKernel(f)
+	_, policy := sharedCompiledTestPolicy(t)
+	cancelledStage(t, f, k, policy)
+	f.assertNoHeldObjects(t)
+	if k.phase[0] != sharedObjectFree {
+		t.Fatalf("object 0 phase %d after the cancelled stage, want FREE", k.phase[0])
+	}
+	object, _, err := f.cmd.stage(t.Context(), policy)
+	if err != nil || object != 0 {
+		t.Fatalf("stage after the cancelled one: object %d %v, want object 0", object, err)
+	}
+}
+
+// TestProductCommanderLoadingOrphanReleased: an object whose stage abort
+// failed is a LOADING orphan; the next stage's retryOrphans aborts it
+// (RECLAIM refuses a LOADING object) and frees it for that stage.
+func TestProductCommanderLoadingOrphanReleased(t *testing.T) {
+	f := newSharedCommanderFixtureFor(t, sharedFloorProfile())
+	k := installSharedArenaKernel(f)
+	_, policy := sharedCompiledTestPolicy(t)
+	k.refuseWrite, k.failAbort = true, true
+	if _, _, err := f.cmd.stage(t.Context(), policy); err == nil {
+		t.Fatal("refused WRITE staged")
+	} else if !strings.Contains(err.Error(), "cleanup: object 0 stays held") {
+		t.Errorf("stage error %q does not name the object its failed abort holds", err)
+	}
+	p := newProductRoutePublisher(f.cmd, nil)
+	if _, counts := p.adoptionReport(); counts["PolicyObjectsOrphaned"] != 1 {
+		t.Errorf("counters %v, want 1 orphaned object", counts)
+	}
+	f.cmd.mu.Lock()
+	orphans := slices.Clone(f.cmd.orphans)
+	f.cmd.mu.Unlock()
+	if len(orphans) != 1 || orphans[0] != 0 || k.phase[0] != sharedObjectLoading {
+		t.Fatalf("failed abort: orphans %v phase %d, want LOADING orphan 0", orphans, k.phase[0])
+	}
+	k.mu.Lock()
+	k.refuseWrite, k.failAbort = false, false
+	k.mu.Unlock()
+	object, _, err := f.cmd.stage(t.Context(), policy)
+	if err != nil || object != 0 {
+		t.Fatalf("stage after the orphan: object %d %v, want the freed object 0", object, err)
+	}
+	if _, counts := p.adoptionReport(); counts["PolicyObjectsOrphaned"] != 0 {
+		t.Errorf("counters %v after the release, want no orphaned object", counts)
+	}
+	f.cmd.settle(object)
+	f.cmd.mu.Lock()
+	defer f.cmd.mu.Unlock()
+	if len(f.cmd.orphans) != 0 || len(f.cmd.used) != 1 {
+		t.Fatalf("after the retry: orphans %v used %v", f.cmd.orphans, f.cmd.used)
+	}
+}
+
+// TestProductCommanderCancelledStagesNoLeak: more cancelled stages in a row
+// than the node has objects leave nothing held, and a live stage succeeds.
+func TestProductCommanderCancelledStagesNoLeak(t *testing.T) {
+	floor := sharedFloorProfile()
+	f := newSharedCommanderFixtureFor(t, floor)
+	k := installSharedArenaKernel(f)
+	_, policy := sharedCompiledTestPolicy(t)
+	for range floor.PolicySlots[0] + 2 {
+		cancelledStage(t, f, k, policy)
+	}
+	f.assertNoHeldObjects(t)
+	if _, _, err := f.cmd.stage(t.Context(), policy); err != nil {
+		t.Fatalf("live stage after the cancelled ones: %v", err)
+	}
+}
+
+// TestProductCommanderStageCancelledDuringBegin: a BEGIN the kernel ran
+// while the caller's ctx ended leaves the object LOADING; the stage still
+// frees it. A BEGIN the kernel refused (still FREE) is not orphaned.
+func TestProductCommanderStageCancelledDuringBegin(t *testing.T) {
+	f := newSharedCommanderFixtureFor(t, sharedFloorProfile())
+	k := installSharedArenaKernel(f)
+	_, policy := sharedCompiledTestPolicy(t)
+	arena := f.fakes["opaque_real_policy_stage"].respond
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	refuse := false
+	f.fakes["opaque_real_policy_stage"].respond = func(r []byte) uint32 {
+		if binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) != sharedStageBegin {
+			return arena(r)
+		}
+		defer cancel()
+		if refuse {
+			return sharedProductRetry
+		}
+		return arena(r)
+	}
+	if _, _, err := f.cmd.stage(ctx, policy); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stage cancelled during BEGIN: %v, want context.Canceled", err)
+	}
+	f.assertNoHeldObjects(t)
+	if k.phase[0] != sharedObjectFree {
+		t.Fatalf("object 0 phase %d after the cancelled BEGIN, want FREE", k.phase[0])
+	}
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	refuse = true
+	if _, _, err := f.cmd.stage(ctx, policy); err == nil {
+		t.Fatal("refused BEGIN staged")
+	}
+	f.assertNoHeldObjects(t)
+	f.fakes["opaque_real_policy_stage"].respond = arena
+	if object, _, err := f.cmd.stage(t.Context(), policy); err != nil || object != 0 {
+		t.Fatalf("stage after the cancelled BEGIN: object %d %v, want object 0", object, err)
+	}
+}
+
+// TestProductCommanderReviseCancelledDuringFinalize: a revision whose ctx
+// ends while FINALIZE runs left its object READY, which ABORT refuses. The
+// object is retired and reclaimed at once, the error is the cancellation
+// alone (not retryable), and the slot is not counted as starved.
+func TestProductCommanderReviseCancelledDuringFinalize(t *testing.T) {
+	f := newSharedCommanderFixtureFor(t, sharedFloorProfile())
+	k := installSharedArenaKernel(f)
+	policy, _ := sharedCompiledTestPolicy(t)
+	if code, err := f.cmd.publishFirst(t.Context(), 0, 100, policy, sharedImageTestInit); err != nil || code != sharedProductOK {
+		t.Fatalf("publish: %d %v", code, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	arena := f.fakes["opaque_real_policy_stage"].respond
+	f.fakes["opaque_real_policy_stage"].respond = func(r []byte) uint32 {
+		if binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) == sharedStageFinalize {
+			defer cancel()
+		}
+		return arena(r)
+	}
+	_, err := f.cmd.revise(ctx, 0, 100, policy)
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrSharedRetryableRefusal) {
+		t.Errorf("revise cancelled during FINALIZE: %v, want context.Canceled, not retryable", err)
+	}
+	f.cmd.mu.Lock()
+	defer f.cmd.mu.Unlock()
+	if k.phase[0] != sharedObjectReady || k.phase[1] != sharedObjectFree {
+		t.Errorf("phases %v, want object 0 READY (published) and 1 FREE", k.phase)
+	}
+	if len(f.cmd.used) != 1 || len(f.cmd.orphans) != 0 || len(f.cmd.starvedSince) != 0 {
+		t.Errorf("used %v orphans %v starved %v", f.cmd.used, f.cmd.orphans, f.cmd.starvedSince)
+	}
+}
+
+// TestProductCommanderStageWaitCancelled: a stage waiting for another
+// stage, whose failed object's ABORT hangs, returns when its own ctx ends
+// and stages nothing.
+func TestProductCommanderStageWaitCancelled(t *testing.T) {
+	f := newSharedCommanderFixtureFor(t, sharedFloorProfile())
+	k := installSharedArenaKernel(f)
+	k.refuseWrite = true
+	_, policy := sharedCompiledTestPolicy(t)
+	arena := f.fakes["opaque_real_policy_stage"].respond
+	aborting, release := make(chan struct{}), make(chan struct{})
+	f.fakes["opaque_real_policy_stage"].respond = func(r []byte) uint32 {
+		if binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) == sharedStageAbort {
+			close(aborting)
+			<-release
+		}
+		return arena(r)
+	}
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() { _, _, err := f.cmd.stage(t.Context(), policy); first <- err }()
+	<-aborting
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	go func() { _, _, err := f.cmd.stage(ctx, policy); second <- err }()
+	select {
+	case err := <-second:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("waiting stage: %v, want its deadline", err)
+		}
+		close(release)
+	case <-time.After(2 * time.Second):
+		t.Error("the stage still waits for the other one after its context ended")
+		close(release)
+		<-second
+	}
+	if err := <-first; err == nil {
+		t.Error("refused WRITE staged")
+	}
+	f.assertNoHeldObjects(t)
+	if ops := sharedStageOps(f.fakes["opaque_real_policy_stage"].requests); len(ops) != 3 {
+		t.Errorf("ops %v, want the first stage's BEGIN, WRITE, ABORT only", ops)
 	}
 }

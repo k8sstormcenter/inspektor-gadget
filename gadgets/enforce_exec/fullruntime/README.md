@@ -1546,7 +1546,17 @@ User-approved G025 capacity thresholds:
   - Census errors: a route that is not ACTIVE for this incarnation and
     cgroup is `ErrSharedRetryableRefusal`; a route slot that is free or
     another cgroup's is `ErrSharedRouteFree`; an image without the switch
-    is `ErrSharedNativeUnavailable`.
+    is `ErrSharedNativeUnavailable`. A census error comes before any
+    committed publish (a publish the kernel refused, which BPF undid,
+    can come before the census that runs again in the retry loop), and
+    the staged object, if any, is released, or orphaned (still held)
+    and retried by each later stage if its release fails. A revision's
+    error wraps `ErrSharedRevisionNotCommitted` only when the census had
+    read the route ACTIVE for the binding's cgroup and then failed (the
+    command, its context, its code or its reply), the admin thread is
+    still running, and the route read again after the failure is the
+    same ACTIVE route (incarnation, cgroup, generation): that route is
+    still in force. A free, foreign or not-ACTIVE route is returned without it.
   - Eligibility: `BindingSession.ClassChangeEligibility` runs the same
     census on the binding's published route and returns it, its verdict
     and the route's last class-change refusal (`ErrSharedClassChangeTainted`
@@ -1852,8 +1862,12 @@ program returned stands even when the caller's context ended while it ran:
 the code decides, as for a reply in time. A publish that never reached the
 kernel (the admin thread did not accept it, or skipped it because the
 context had ended) is not committed: its staged object is released, and a
-revision's error wraps `ErrSharedRevisionNotCommitted`. Otherwise the
-read-back decides:
+revision's error wraps `ErrSharedRevisionNotCommitted`. That error is
+sufficient, not necessary: it proves the previous route is still in force,
+but its absence only means "not proven". A revision whose wait for the slot
+or for another stage ended, whose stage failed or was refused, or whose drain
+or wait ended after `RETRY` or `BUSY` committed nothing either, and returns
+without it. In every other case the read-back decides:
 
 - **Committed**: the route is ACTIVE with this node's scope and cgroup, at
   generation expected+1, and the ACTIVE record's ticket names the staged
@@ -1901,6 +1915,54 @@ read-back decides:
 Every other refusal of a revision (`RETRY`, `BUSY`, `TAINTED`, a drain
 timeout, a census refusal) is a reply with no error, so BPF undid it, and
 its staged object is released at once.
+
+A stage that fails (a refused command, or a context that ended during
+BEGIN, a WRITE or FINALIZE) frees its object at once with a context of
+its own, bounded by a short timeout, so the caller's ended context never
+leaves it held. The object's phase decides how: a LOADING one is aborted,
+and one whose FINALIZE ran before the context ended is READY, which ABORT
+refuses, so it is retired and reclaimed. A BEGIN the kernel refused leaves
+the object FREE, and nothing is held. A cleanup that fails never changes
+what a stage's or a publication's error is (`errors.Is`): it is added as
+text at most, so it cannot make a terminal error retryable. Stages run one
+at a time, a failed one's cleanup included; a stage waits for another one
+only until its own context ends. The image index does the same for its BEGIN: the
+set is tracked by its scope from BEGIN on, so a BEGIN whose call failed
+after the kernel ran it is found and discarded at once. Cleanup is
+detached from the caller's context only for what that call created: the
+discard of a failed build or publication (BEGIN, the ledger reservation,
+the keys, the publish) runs with a context of its own, bounded by the same
+timeout. A set or an object left by an earlier operation (a build's
+earlier set, a recycle's set, an earlier revision's object) is discarded
+only until the caller's context ends, at most that timeout. If a set's discard fails, the set stays tracked with a fault, the
+slot's next build discards it first, and health reports it (Degraded)
+until it is released. A retry ticker of the publisher (every 30 s, stopped
+and joined by its Close) retries the discard of every faulted set, each
+bounded by the same timeout, so a one-time failure heals without a new
+build. A stage never does, so one slot's cleanup cannot use up the
+deadline of another slot's publication; health only reads. A set a
+snapshot record references is a publication's: it is kept and not
+faulted. A discard derives the keys already deleted from the kernel's
+present count, never from a local tally, so a DELETE that ran in part
+before its deadline (or whose read-back failed) resumes where the kernel
+stopped. Health also reports any image descriptor in use that no ledger
+entry accounts for.
+
+**One writer per slot.** A first publication, a revision and a recycle of
+a slot each hold the slot's lock from start to end, so they never overlap
+and one slot's image set has one writer at a time. Each waits for the lock
+only until its own context ends, and then returns that error without
+sending a command. The retry of a faulted set never waits: it skips a slot
+whose lock is held and tries again at the next tick, but while it runs an
+operation on that slot waits for it.
+
+If freeing the object of a failed stage itself fails, it is kept as an orphan and
+each later stage retries its release first: a LOADING orphan is aborted, a
+READY one retired and reclaimed. The stage's error names the held object, and
+the counters of `NodeEnforcer.AdoptionReport` carry the number of orphans
+held now (`PolicyObjectsOrphaned`; not Degraded, because an object still
+pinned after a recycle is an orphan too, until its pins drain). No policy object stays held for the
+node's life.
 
 Refused adoptions are reported in three places, until the slot is recycled:
 `SharedBindingStatus.Adoption`, `NodeEnforcer.AdoptionReport` (the slots and

@@ -179,6 +179,7 @@ func (n *NodeEnforcer) withImageIndex(p *sharedLiveProductPublisher, bindings sh
 	}
 	index.overlayUnavailable = n.host.overlayUnavailable
 	cmd.image = index
+	p.startImageRetry(cmd, sharedImageRetryInterval)
 	return nil
 }
 
