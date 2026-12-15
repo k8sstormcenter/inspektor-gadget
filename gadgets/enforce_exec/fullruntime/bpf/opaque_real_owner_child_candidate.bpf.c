@@ -7826,7 +7826,7 @@ static __always_inline void real_owner_capsule_stat(__u32 index)
  * settled exactly like a skipped exit: by the stale-frame heal at the task's
  * next exec begin or by task_free (the receipt stays pending: fail closed). */
 #if defined(__TARGET_ARCH_x86)
-#define REAL_OWNER_SYSCALL_NR(regs) ((regs)->orig_ax)
+#define REAL_OWNER_SYSCALL_NR(regs) ((int)(regs)->orig_ax)
 static __always_inline int real_owner_exec_syscall(long nr)
 {
 	return nr == 59 || nr == 322 || nr == 11 || nr == 358 ||

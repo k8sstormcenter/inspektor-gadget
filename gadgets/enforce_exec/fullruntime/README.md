@@ -672,6 +672,18 @@ root or its mount tree: `chroot`, `pivot_root`, a new user namespace, a clone
 or `unshare` with `CLONE_NEWNS`, `setns` into a mount or user namespace (or
 with type 0), `mount`, `move_mount`, `umount` and the new mount API.
 
+The hooks that decide by syscall number (`capable`, for `unshare`, `setns`
+and the new mount API) read it as the kernel does, with
+`root_barrier_syscall_nr` returning the low 32 bits (`(int)orig_ax` on
+x86_64, `syscallno` on arm64). x86_64 dispatches on the low 32 bits of the
+number, so a call made with a bit in 32..63 set runs the same syscall; the
+barrier judges it the same, denying it for a covered task and counting it as
+an Audit fault. The x32 bit (30) and the compat handling are unchanged: an
+ia32 or x32 `CAP_SYS_ADMIN` syscall is judged `ROOT_BARRIER_COMPAT`.
+`TestSyscallNumberHighBits` in `gadgets/common/rootbarrier/kerneltest` pins
+this for `setns`, `unshare` and `fsopen`, under Strict and under Audit, with
+and without the high bit.
+
 - **Who is covered.** The barrier reads the exec verdict's own route state:
   a task is covered when its cgroup has an ACTIVE **Strict** route (an
   adopting or latched one included). An Audit route, no route, or a route

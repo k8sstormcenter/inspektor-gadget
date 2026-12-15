@@ -275,3 +275,23 @@ func TestK3ExitTable(t *testing.T) {
 		t.Errorf("README K3 exit table has %d rows, the test pins %d", got, len(rows))
 	}
 }
+
+// TestSyscallNumberTruncationPinned (no kernel): the x86 syscall-number
+// readers truncate to a signed 32-bit value, so a number with a bit in
+// 32..63 set (which the kernel ignores) is judged the same as its low 32
+// bits. gadgets/common/root_barrier.h is shared with node-agent and compared
+// byte for byte by its forkdrift check; keep the line and comment identical.
+func TestSyscallNumberTruncationPinned(t *testing.T) {
+	for path, want := range map[string]string{
+		"../../common/root_barrier.h":                 "// The kernel dispatches on the low 32 bits only (syscall_get_nr).\n\treturn (int)BPF_CORE_READ(regs, orig_ax);",
+		"bpf/opaque_real_owner_child_candidate.bpf.c": "#define REAL_OWNER_SYSCALL_NR(regs) ((int)(regs)->orig_ax)",
+	} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("%s does not truncate the syscall number; want %q", path, want)
+		}
+	}
+}
