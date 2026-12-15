@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -747,5 +748,31 @@ func TestSharedClassChangeStashMissDuringCensusUnknown(t *testing.T) {
 	_, err := f.cmd.classChangeEligibility(t.Context(), 0, 100)
 	if !errors.Is(err, ErrSharedClassChangeUnstamped) || errors.Is(err, ErrSharedClassChangeTainted) {
 		t.Fatalf("a miss during the census: %v, want ErrSharedClassChangeUnstamped only", err)
+	}
+}
+
+// #83 round 9: recursion misses (or an unreadable count) refuse Audit to
+// Strict on the whole node, so the node reports them Degraded, with the
+// reason; a zero count and an object without the class change report nothing.
+func TestSharedClassChangeMissesDegraded(t *testing.T) {
+	for name, c := range map[string]struct {
+		classChange bool
+		misses      uint64
+		err         error
+		want        string
+	}{
+		"none":            {true, 0, nil, ""},
+		"missed":          {true, 3, nil, "skipped a K3 tracing program 3 times"},
+		"unreadable":      {true, 0, errors.New("EPERM"), "EPERM"},
+		"no class change": {false, 3, nil, ""},
+	} {
+		f := newSharedCommanderFixture(t)
+		f.cmd.classChange = c.classChange
+		f.cmd.k3Misses = func() (uint64, error) { return c.misses, c.err }
+		n := &NodeEnforcer{host: &sharedHostState{live: &sharedLiveCandidate{publisher: &sharedLiveProductPublisher{productRoutePublisher: &productRoutePublisher{cmd: f.cmd}}}}}
+		err := n.k3MissesDegraded()
+		if (err != nil) != (c.want != "") || err != nil && (!strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "Audit to Strict switch refused on this node")) {
+			t.Errorf("%s: %v, want %q", name, err, c.want)
+		}
 	}
 }

@@ -114,22 +114,22 @@ func (n *NodeEnforcer) borrowSharedProductPublisher(gc operators.GadgetContext, 
 	if err := n.withImageIndex(p, maps[sharedImageBindingsMap]); err != nil {
 		return nil, errors.Join(err, p.Close())
 	}
-	return p.withBindings(maps["se_bindings"]).withRoots(maps[sharedBindingRootsMap]).withSetnsStash(gc), nil
+	return p.withBindings(maps["se_bindings"]).withRoots(maps[sharedBindingRootsMap]).withK3Misses(gc), nil
 }
 
-// withSetnsStash gives a class-change commander the recursion-miss reader of
-// the K3 setns target stash programs. A missing program leaves the reader
+// withK3Misses gives a class-change commander the recursion-miss reader of
+// the K3 tracing programs. A missing program leaves the reader
 // failing: every census is then history unknown. Never nil.
-func (p *sharedLiveProductPublisher) withSetnsStash(gc operators.GadgetContext) *sharedLiveProductPublisher {
+func (p *sharedLiveProductPublisher) withK3Misses(gc operators.GadgetContext) *sharedLiveProductPublisher {
 	if cmd, ok := p.cmd.(*productCommander); ok && cmd.classChange {
-		var stash []ebpf.ProgramID
-		for name := range sharedMntnsPrograms {
+		var programs []ebpf.ProgramID
+		for _, name := range sharedK3TracingPrograms() {
 			value, _ := gc.GetVar(operators.NativeAttachmentPrefix + name)
 			if receipt, _ := value.(*operators.NativeAttachment); receipt != nil && receipt.ProgramID != 0 {
-				stash = append(stash, ebpf.ProgramID(receipt.ProgramID))
+				programs = append(programs, ebpf.ProgramID(receipt.ProgramID))
 			}
 		}
-		cmd.k3Misses = sharedMntnsRecursionMisses(stash)
+		cmd.k3Misses = sharedK3RecursionMisses(programs)
 	}
 	return p
 }

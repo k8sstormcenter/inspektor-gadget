@@ -25,7 +25,8 @@
 #   em_file_mprotect (file_mprotect). They are attached too. And the K3
 #   setns target stash (product objects): real_owner_mntns_enter
 #   (fentry/mntns_install) and real_owner_mntns_exit (fexit/mntns_install),
-#   attached before the barrier (nativeattach.Rank).
+#   attached before the barrier (nativeattach.Rank), and the K3 cgroup
+#   leave: real_owner_cgroup_leave (fentry/css_set_move_task).
 # A new trampoline program fails that test until it is either listed here or
 # deliberately added to the pinned attach set.
 #

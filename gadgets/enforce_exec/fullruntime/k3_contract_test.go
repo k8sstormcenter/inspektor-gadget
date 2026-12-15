@@ -183,7 +183,16 @@ func TestK3ExitTable(t *testing.T) {
 		{barrier, "root_barrier_judge(void *ctx, enum root_barrier_op op, __u64 arg)\n{\n\t// A prefixed name: the predicate expands here, in this scope. 64 bits,\n\t// so that a wide value is a fault and not truncated to \"not covered\".\n\t__u64 root_barrier_coverage_value =\n\t\tROOT_BARRIER_COVERED(bpf_get_current_task_btf());", 1},
 		{barrier, "return root_barrier_judge(ctx, ROOT_BARRIER_SETNS,", 1},
 	}
+	// A task that leaves the route's cgroup, or is born outside it: judged
+	// where the kernel moves it, from the cgroup it leaves, sticky for any
+	// class but Strict.
+	leave := []pin{
+		{verdict, "SEC(\"fentry/css_set_move_task\")\nint BPF_PROG(real_owner_cgroup_leave, struct task_struct *task,\n\t     struct css_set *from, struct css_set *to)\n{", 1},
+		{verdict, "if (!source)\n\t\tsource = bpf_get_current_cgroup_id(); /* a birth */\n\tif (source == target)\n\t\treturn 0;", 1},
+		{verdict, "a->cgroup_identity == source && a->phase == SE_ROUTE_ACTIVE &&\n\t    a->execution_class != 2)\n\t\tse_k3_sticky_locked(k3);", 1},
+	}
 	rows := map[string][]pin{
+		"cgroup leave": leave,
 		"exec: admission fault": {
 			{verdict, "if (r == SE_ROUTE_AUDIT_FAULT ||\n\t    (r == SE_ROUTE_OWNED && claim->execution_class == 1))", 1},
 			{verdict, "int deny = se_k3_admission_locked(k3, r == SE_ROUTE_OWNED, tracked,\n\t\t\t\t\t  marked, same, a->execution_class);", 1},

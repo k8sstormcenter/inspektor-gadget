@@ -201,15 +201,17 @@ type sharedLiveCandidate struct {
 }
 
 // sharedCandidateAttachSet is the pinned steady-state trampoline attach set
-// of the shared candidate, D1 (LSM-only prototype): 17 links, 15 BPF LSM
-// hooks and 2 fentry/fexit: task_free 2 (the product release and the exec capsule's death
+// of the shared candidate, D1 (LSM-only prototype): 18 links, 15 BPF LSM
+// hooks and 3 fentry/fexit: task_free 2 (the product release and the exec capsule's death
 // retire), task_alloc 1, bprm_creds_for_exec 1 (the exec frame's begin),
 // bprm_check_security 1, bprm_committed_creds 1, the 7 root barrier
 // programs (gadgets/common/root_barrier.h; its task_alloc body runs inline in
 // the task_alloc source program) and the 2 programs of the executable-mapping
 // gate (full/shared_exec_map.h): mmap_file 1, file_mprotect 1; and, product
 // objects, the fentry and fexit of mntns_install (the setns target stash the
-// root barrier reads, K3; nativeattach.Rank orders them before the barrier).
+// root barrier reads, K3; nativeattach.Rank orders them before the barrier)
+// and the fentry of css_set_move_task (a task leaving an Audit route's
+// cgroup, K3).
 // Every other program of the image must be disabled by its packaged
 // metadata.
 var sharedCandidateAttachSet = map[string]string{
@@ -234,6 +236,8 @@ var sharedCandidateAttachSet = map[string]string{
 	// The root barrier's setns target (README, "Root barrier").
 	"real_owner_mntns_enter": "mntns_install",
 	"real_owner_mntns_exit":  "mntns_install",
+	// K3: a task that leaves an Audit route's cgroup.
+	sharedCgroupLeaveProgram: "css_set_move_task",
 }
 
 // sharedCandidateProbeSet is the pinned non-trampoline part of the steady
@@ -957,7 +961,9 @@ func sharedProductReady(health sharedLiveHealth, strictRefused error) error {
 
 // Degraded joins the live node's Degraded conditions (nil: none): a
 // fail-closed Degraded window, the image ledger (G020 ruling), a refused
-// adoption, a revision report, verdict loss and the overlay layout. It
+// adoption, a revision report, verdict loss, the overlay layout and
+// recursion misses of the K3 tracing programs (Audit to Strict refused on
+// the whole node). It
 // never makes Ready fail. A node that is not live reports startup
 // incomplete.
 func (n *NodeEnforcer) Degraded(gc operators.GadgetContext) error {
@@ -969,7 +975,36 @@ func (n *NodeEnforcer) Degraded(gc operators.GadgetContext) error {
 	health := n.liveHealthLocked()
 	n.mu.Unlock()
 	_, degraded := health.checks()
-	return errors.Join(append(degraded, n.adoptionDegraded(), n.revisionDegraded(), n.verdictLossDegraded(), n.overlayDegraded())...)
+	return errors.Join(append(degraded, n.adoptionDegraded(), n.revisionDegraded(), n.verdictLossDegraded(), n.overlayDegraded(), n.k3MissesDegraded())...)
+}
+
+// k3MissesDegraded reports what makes every census of the node history
+// unknown (ErrSharedClassChangeUnstamped): Audit to Strict is refused for
+// every container until the node restarts. Enforcement is not affected. A
+// workload can cause it (README, K3: preempt=full or voluntary).
+func (n *NodeEnforcer) k3MissesDegraded() error {
+	n.mu.Lock()
+	var publisher SharedRoutePublisher
+	if n.host != nil && n.host.live != nil {
+		publisher = n.host.live.publisher
+	}
+	n.mu.Unlock()
+	live, ok := publisher.(*sharedLiveProductPublisher)
+	if !ok || live == nil {
+		return nil
+	}
+	cmd, ok := live.cmd.(*productCommander)
+	if !ok || !cmd.classChange || cmd.k3Misses == nil {
+		return nil
+	}
+	misses, err := cmd.k3Misses()
+	if err != nil {
+		return fmt.Errorf("live Audit to Strict switch refused on this node: %w", err)
+	}
+	if misses != 0 {
+		return fmt.Errorf("live Audit to Strict switch refused on this node until the agent restarts: the kernel skipped a K3 tracing program %d times (recursion_misses)", misses)
+	}
+	return nil
 }
 
 // BeforeStop must precede host StopGadget. It joins native commands; it neither
@@ -1139,7 +1174,7 @@ func (n *NodeEnforcer) ReleaseAfterDetach() error {
 }
 
 // startLiveCandidate borrows exactly the pinned attach set's native receipts
-// (17 trampoline links, task_free 2, plus the 5 pinned raw_tp/tp_btf links).
+// (18 trampoline links, task_free 2, plus the 5 pinned raw_tp/tp_btf links).
 // The eBPF operator published them only after the whole transaction attached;
 // their Check is the operator's nativeReadinessCheck (link present by ID,
 // same program). It then starts the product reaper over the borrowed

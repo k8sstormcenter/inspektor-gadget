@@ -21,6 +21,9 @@
  *                   a moved sequence refuses the commit.
  *   sticky          bumped at every Audit event that leaves no task mark:
  *                   a root barrier operation, a mapping-gate would-deny, a
+ *                   task that leaves the route's cgroup or is born outside
+ *                   it (real_owner_cgroup_leave: the census walks the exact
+ *                   cgroup only), a
  *                   frozen Audit exec admitted after its route turned
  *                   Strict; and an unevaluated birth, whose child joins
  *                   its cgroup only at cgroup_post_fork, after the bump,
@@ -61,7 +64,8 @@ se_k3_sticky_locked(struct se_k3_route *k)
  * gains a TASK (a TASK is built only at a birth whose parent has one, or
  * by an adoption, which a first publication follows and resets this
  * cell), so the census counts it untracked, with every task it forks,
- * while any of them lives in the cgroup:
+ * while any of them lives in the cgroup (one that leaves it is sticky,
+ * real_owner_cgroup_leave):
  *   birth  the forking task is in the cgroup, alive, from task_alloc until
  *          cgroup_post_fork links the child, so a census after the bump
  *          counts the parent or the child; a census before it reads a

@@ -295,12 +295,13 @@ func TestSharedNodeClassChangeDrainAttached(t *testing.T) {
 }
 
 // TestSharedNodeClassChangeStashMissesAttached (#83 round 5): the live
-// commander reads the real recursion misses of the setns target stash
+// commander reads the real recursion misses of the K3 tracing
 // programs (zero on this node), and a nonzero count (forced through the
 // reader: a real trampoline recursion miss cannot be provoked on demand)
 // makes the census history unknown: no eligibility, the Audit -> Strict
 // publish refused with ErrSharedClassChangeUnstamped (never
-// ErrSharedClassChangeTainted) and the Audit route kept.
+// ErrSharedClassChangeTainted) the Audit route kept, and the node
+// Degraded with the reason (round 9).
 func TestSharedNodeClassChangeStashMissesAttached(t *testing.T) {
 	e := sharedClassChangeStart(t)
 	init := startSharedPipeInit(t, e.cgroup("miss"), "ig15-g019-m4-miss-init")
@@ -329,6 +330,9 @@ func TestSharedNodeClassChangeStashMissesAttached(t *testing.T) {
 	if el, err := s.ClassChangeEligibility(e.ctx); err != nil || !el.Eligible {
 		t.Fatalf("eligibility with no misses: %+v %v", el, err)
 	}
+	if err := e.node.k3MissesDegraded(); err != nil {
+		t.Fatalf("node Degraded with no misses: %v", err)
+	}
 	cmd.k3Misses = func() (uint64, error) {
 		misses, err := real()
 		return misses + 1, err
@@ -343,6 +347,9 @@ func TestSharedNodeClassChangeStashMissesAttached(t *testing.T) {
 	}
 	if route := mustRoute(t, publisher, slot); route.Class != sharedClassAudit {
 		t.Fatalf("route %+v after the refused switch, want Audit kept", route)
+	}
+	if err := e.node.Degraded(e.gc); err == nil || !strings.Contains(err.Error(), "skipped a K3 tracing program 1 times") {
+		t.Fatalf("node Degraded with a miss: %v, want the K3 reason", err)
 	}
 	t.Logf("STASH MISSES: live reader 0, forced miss refused as unknown history, Audit kept")
 }

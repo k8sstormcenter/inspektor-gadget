@@ -38,8 +38,11 @@ const (
 	KernelCheckMinRelease = "min-release"
 	// KernelCheckTraceTarget: the kernel BTF has no traceable function
 	// the product's fentry/fexit programs attach to (mntns_install, the
-	// K3 setns target), or not with the expected prototype. Without it
-	// the product object does not load, so the gate refuses up front.
+	// K3 setns target; css_set_move_task, the K3 cgroup leave), or not
+	// with the expected prototype. Without it the product object does not
+	// load, so the exec product gate refuses up front. Only that gate runs
+	// the check (admitExecKernel), never AdmitKernel: the other sections
+	// attach to neither.
 	KernelCheckTraceTarget = "trace-target"
 )
 
@@ -96,7 +99,8 @@ func kernelCheckFailed(check string, err error) *KernelCheckError {
 	return &KernelCheckError{Check: check, Err: err}
 }
 
-// AdmitKernel runs the checks of the product kernel gate (SharedProductKernel)
+// AdmitKernel runs the checks of the product kernel gate (SharedProductKernel),
+// without its exec-only trace-target check (KernelCheckTraceTarget),
 // on the running kernel, for the other BPF LSM sections of an agent: the
 // architecture is a product architecture (amd64 or arm64), the vmlinux BTF
 // sha256 is readable lowercase hex, the release is non-empty (and 6.0 or
@@ -155,13 +159,23 @@ func admitKernelIdentity(p sharedProductKernelProbe) (KernelIdentity, error) {
 	if err := requireBPFLSM(lsm); err != nil {
 		return KernelIdentity{}, kernelCheckFailed(KernelCheckBPFLSM, err)
 	}
-	if err := p.traceTargets(); err != nil {
-		return KernelIdentity{}, kernelCheckFailed(KernelCheckTraceTarget, err)
-	}
 	if err := checkSharedProductKernelRuntime(p); err != nil {
 		return KernelIdentity{}, err
 	}
 	return KernelIdentity{Arch: arch, Release: release, BTF: digest, BuildID: buildID}, nil
+}
+
+// admitExecKernel is admitKernelIdentity plus what only the exec product
+// object needs: the functions its fentry/fexit programs attach to.
+func admitExecKernel(p sharedProductKernelProbe) (KernelIdentity, error) {
+	id, err := admitKernelIdentity(p)
+	if err != nil {
+		return KernelIdentity{}, err
+	}
+	if err := p.traceTargets(); err != nil {
+		return KernelIdentity{}, kernelCheckFailed(KernelCheckTraceTarget, err)
+	}
+	return id, nil
 }
 
 // CheckKernelRuntime re-reads the two kernel controls that can change while

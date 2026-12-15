@@ -2889,6 +2889,57 @@ static __attribute__((noinline)) __u32 real_owner_setns_target(void)
 #else
 #define REAL_OWNER_SETNS_TARGET() 0
 #endif
+#ifdef ENFORCE_EXEC_POOL_OPAQUE_PRODUCT_PUBLISHER_CANDIDATE
+/* K3: the census walks the route's exact cgroup, so a task that leaves it,
+ * or is born outside it, is out of its sight with whatever it ran under
+ * Audit. css_set_move_task(task, from, to, ...) is the one place where a
+ * task changes its cgroup: every migration (cgroup.procs, cgroup.threads;
+ * called once per thread), a birth (cgroup_post_fork, from 0: the current
+ * task is the parent, and to is not its cgroup with CLONE_INTO_CGROUP) and
+ * an exit (to 0). It runs under css_set_lock, before the task is linked to
+ * its new cgroup. A task that leaves the cgroup of an ACTIVE route whose
+ * class is not Strict is sticky, whoever it is and wherever it goes; one
+ * that comes back changes nothing. A census walk takes css_set_lock for
+ * each step, so a walk that misses the task ends after this bump, and the
+ * commit, which re-reads the cell under the route lock, refuses.
+ * Under Strict nothing moves: the task leaves the route's scope (README,
+ * "Scope"), as it does with no switch.
+ * from and to can be 0, which the verifier does not know (a null check
+ * would be removed): probe reads, where a null pointer reads 0, and no
+ * cgroup has id 0. Interrupts are off under css_set_lock: no preemption
+ * re-enters this program. */
+SEC("fentry/css_set_move_task")
+int BPF_PROG(real_owner_cgroup_leave, struct task_struct *task,
+	     struct css_set *from, struct css_set *to)
+{
+	__u64 target = BPF_CORE_READ(to, dfl_cgrp, kn, id);
+	if (!target)
+		return 0; /* an exit */
+	__u64 source = BPF_CORE_READ(from, dfl_cgrp, kn, id);
+	if (!source)
+		source = bpf_get_current_cgroup_id(); /* a birth */
+	if (source == target)
+		return 0;
+	const __u64 *entry = se_opaque_real_route_index(&source);
+	if (!entry)
+		return 0;
+	__u64 loc = __sync_val_compare_and_swap((__u64 *)entry, 0, 0);
+	__u32 slot = (__u32)loc;
+	if (!loc || slot >= SE_ROUTE_CAPACITY)
+		return 0;
+	struct se_route_anchor *a = se_opaque_real_route_anchor(&slot);
+	struct se_k3_route *k3 = real_owner_k3_lookup(slot);
+	if (!a)
+		return 0;
+	bpf_spin_lock(&a->lock);
+	if (a->incarnation && a->incarnation == (__u32)(loc >> 32) &&
+	    a->cgroup_identity == source && a->phase == SE_ROUTE_ACTIVE &&
+	    a->execution_class != 2)
+		se_k3_sticky_locked(k3);
+	bpf_spin_unlock(&a->lock);
+	return 0;
+}
+#endif
 /* setns: 0 for another operation, 1 for a setns, 2 for a setns with
  * nstype CLONE_NEWNS (the only one that reads the target). */
 static __attribute__((noinline)) int real_owner_root_barrier_coverage(int setns)

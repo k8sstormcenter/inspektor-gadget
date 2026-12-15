@@ -232,7 +232,7 @@ func liveSharedImageOverlayLayout() (uint32, error) {
 
 // verifySharedCandidateKernel admits the qualified candidate's kernel
 // (qualification builds only) on the product gate's checks
-// (admitKernelIdentity). The canary negative test may skip the LSM-list
+// (admitExecKernel). The canary negative test may skip the LSM-list
 // check (sharedSkipLSMListGate) to show that the startup canary alone
 // refuses a kernel whose BPF LSM programs never run.
 func verifySharedCandidateKernel() error {
@@ -240,7 +240,7 @@ func verifySharedCandidateKernel() error {
 	if sharedSkipLSMListGate() {
 		p.lsm = func() (string, error) { return "bpf", nil }
 	}
-	_, err := admitKernelIdentity(p)
+	_, err := admitExecKernel(p)
 	return err
 }
 
@@ -270,13 +270,12 @@ var sharedProductKernelProbes = sharedProductKernelProbe{
 	traceTargets: kernelTraceTargets,
 }
 
-// kernelTraceTargets requires the kernel BTF FUNC
-// mntns_install(struct nsset *, struct ns_common *) returning int: the
-// target of the K3 setns stash's fentry and fexit (real_owner_mntns_enter,
-// real_owner_mntns_exit). It is the install operation of
-// mntns_operations, so it is address-taken and keeps its symbol on every
-// kernel; a kernel whose BTF lacks it (or changed it) cannot load the
-// product object.
+// kernelTraceTargets requires the kernel BTF functions the K3 tracing
+// programs attach to: int mntns_install(struct nsset *, struct ns_common *)
+// (real_owner_mntns_enter, real_owner_mntns_exit: the setns target stash)
+// and void css_set_move_task(struct task_struct *, struct css_set *, struct
+// css_set *, bool) (real_owner_cgroup_leave). A kernel whose BTF lacks one
+// (or changed it) cannot load the product object.
 func kernelTraceTargets() error {
 	spec, err := btf.LoadKernelSpec()
 	if err != nil {
@@ -286,26 +285,40 @@ func kernelTraceTargets() error {
 }
 
 func checkTraceTargets(spec *btf.Spec) error {
-	var fn *btf.Func
-	if err := spec.TypeByName("mntns_install", &fn); err != nil {
-		return fmt.Errorf("kernel BTF has no traceable mntns_install: %w", err)
-	}
-	proto, ok := fn.Type.(*btf.FuncProto)
-	if !ok || len(proto.Params) != 2 {
-		return fmt.Errorf("kernel BTF mntns_install is not mntns_install(nsset, ns)")
-	}
-	for i, want := range []string{"nsset", "ns_common"} {
-		ptr, ok := btf.UnderlyingType(proto.Params[i].Type).(*btf.Pointer)
-		var st *btf.Struct
-		if ok {
-			st, ok = btf.UnderlyingType(ptr.Target).(*btf.Struct)
+	for _, want := range []struct {
+		name    string
+		structs []string // leading struct pointer parameters
+		params  int
+		void    bool // returns void, else int
+	}{
+		{"mntns_install", []string{"nsset", "ns_common"}, 2, false},
+		{"css_set_move_task", []string{"task_struct", "css_set", "css_set"}, 4, true},
+	} {
+		var fn *btf.Func
+		if err := spec.TypeByName(want.name, &fn); err != nil {
+			return fmt.Errorf("kernel BTF has no traceable %s: %w", want.name, err)
 		}
-		if !ok || st.Name != want {
-			return fmt.Errorf("kernel BTF mntns_install parameter %d is not a struct %s pointer", i, want)
+		proto, ok := fn.Type.(*btf.FuncProto)
+		if !ok || len(proto.Params) != want.params {
+			return fmt.Errorf("kernel BTF %s does not have %d parameters", want.name, want.params)
 		}
-	}
-	if ret, ok := btf.UnderlyingType(proto.Return).(*btf.Int); !ok || ret.Size != 4 {
-		return fmt.Errorf("kernel BTF mntns_install does not return int")
+		for i, name := range want.structs {
+			ptr, ok := btf.UnderlyingType(proto.Params[i].Type).(*btf.Pointer)
+			var st *btf.Struct
+			if ok {
+				st, ok = btf.UnderlyingType(ptr.Target).(*btf.Struct)
+			}
+			if !ok || st.Name != name {
+				return fmt.Errorf("kernel BTF %s parameter %d is not a struct %s pointer", want.name, i, name)
+			}
+		}
+		ret := btf.UnderlyingType(proto.Return)
+		if _, isVoid := ret.(*btf.Void); want.void != isVoid {
+			return fmt.Errorf("kernel BTF %s has an unexpected return type", want.name)
+		}
+		if i32, ok := ret.(*btf.Int); !want.void && (!ok || i32.Size != 4) {
+			return fmt.Errorf("kernel BTF %s does not return int", want.name)
+		}
 	}
 	return nil
 }
@@ -313,8 +326,8 @@ func checkTraceTargets(spec *btf.Spec) error {
 // sharedProductKernelCheck is the product kernel gate; tests replace it.
 var sharedProductKernelCheck = verifySharedProductKernel
 
-// verifySharedProductKernel is the product kernel gate (admitKernelIdentity,
-// the check exported as AdmitKernel): a product architecture (amd64 or
+// verifySharedProductKernel is the product kernel gate (admitExecKernel: the
+// checks exported as AdmitKernel, then the trace targets): a product architecture (amd64 or
 // arm64, sharedProductArches), a readable lowercase-hex vmlinux BTF sha256, a
 // non-empty release, a lowercase-hex GNU build-id, bpf LSM active, ftrace
 // enabled and no livepatch. Every kernel is admitted the same
@@ -322,7 +335,7 @@ var sharedProductKernelCheck = verifySharedProductKernel
 // kernel's identity. Every refusal wraps both the *KernelCheckError and
 // ErrSharedNativeUnavailable.
 func verifySharedProductKernel() (KernelIdentity, error) {
-	id, err := admitKernelIdentity(sharedProductKernelProbes)
+	id, err := admitExecKernel(sharedProductKernelProbes)
 	if err != nil {
 		return KernelIdentity{}, fmt.Errorf("shared product node refused: %w: %w", err, ErrSharedNativeUnavailable)
 	}
