@@ -18,14 +18,16 @@
 #define INC 9
 #define AUDIT 1
 #define STRICT 2
+#define MNTNS 4026532001U
 
 static struct se_k3_route k;
 
+#define NEWNS 0x20000
 static void reset(void)
 {
 	memset(&k, 0xa5, sizeof(k));
-	se_k3_reset_locked(&k, INC);
-	assert(k.incarnation == INC && !k.reserved && !k.taint_sequence &&
+	se_k3_reset_locked(&k, INC, MNTNS);
+	assert(k.incarnation == INC && k.mntns == MNTNS && !k.taint_sequence &&
 	       !k.sticky);
 }
 
@@ -219,6 +221,106 @@ static void unevaluated_birth(void)
 	assert(se_k3_audit_recheck(0, 0, AUDIT, 1) == SE_K3_UNSELECTED);
 }
 
+/* An unevaluated birth or a root barrier setns of an untracked task (a
+ * runtime exec entry) moves the sequence, which the census token then
+ * matches once the entry is gone; a tracked task's is sticky for the
+ * incarnation. */
+static void untracked_event(void)
+{
+	reset();
+	se_k3_untracked_locked(&k, 1);
+	se_k3_untracked_locked(&k, 1);
+	assert(k.taint_sequence == 2 && !k.sticky);
+	assert(se_k3_tainted_locked(&k, INC, 0));
+	assert(!se_k3_tainted_locked(&k, INC, 2));
+	se_k3_untracked_locked(&k, 0);
+	assert(k.taint_sequence == 2 && k.sticky == 1);
+	assert(se_k3_tainted_locked(&k, INC, 2));
+	se_k3_untracked_locked(0, 1);
+	se_k3_untracked_locked(0, 0);
+}
+
+/* A setns counts as the entry's own only into the mount namespace stamped
+ * in this incarnation's cell: the host's or another container's (any other
+ * inum), an unprovable target (0), an unstamped cell or another
+ * incarnation is sticky. */
+static void setns_own(void)
+{
+	reset();
+	assert(se_k3_setns_own_locked(&k, INC, NEWNS, MNTNS));
+	assert(!se_k3_setns_own_locked(&k, INC, NEWNS, MNTNS + 1));
+	assert(!se_k3_setns_own_locked(&k, INC, NEWNS, 0));
+	assert(!se_k3_setns_own_locked(&k, INC + 1, NEWNS, MNTNS));
+	assert(!se_k3_setns_own_locked(&k, 0, NEWNS, MNTNS));
+	assert(!se_k3_setns_own_locked(0, INC, NEWNS, MNTNS));
+	/* The barrier's decision: only an untracked setns into its own
+	 * namespace moves the sequence. */
+	se_k3_untracked_locked(&k, 1 && se_k3_setns_own_locked(&k, INC, NEWNS,
+							       MNTNS + 1));
+	assert(k.sticky == 1 && !k.taint_sequence);
+	se_k3_untracked_locked(&k, 1 && se_k3_setns_own_locked(&k, INC, NEWNS,
+							       MNTNS));
+	assert(k.sticky == 1 && k.taint_sequence == 1);
+	se_k3_reset_locked(&k, INC, 0);
+	assert(!se_k3_setns_own_locked(&k, INC, NEWNS, 0));
+}
+
+/* The kind decides with nstype 0 (crun): every kind but mount and user is
+ * live history whatever its inum; a user namespace, no kind, an unknown bit
+ * and two kinds at once are sticky. */
+static void setns_kind(void)
+{
+	static const __u32 other[] = { 0x80,	   0x02000000, 0x04000000,
+				       0x08000000, 0x20000000, 0x40000000 };
+	static const __u32 bad[] = { 0,
+				     0x10000000,
+				     0x1,
+				     0x100,
+				     0x80000000,
+				     0x08000000 | 0x40000000,
+				     NEWNS | 0x40000000 };
+	reset();
+	for (unsigned i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
+		assert(se_k3_setns_own_locked(&k, INC, other[i], MNTNS + 1));
+		assert(!se_k3_setns_own_locked(&k, INC + 1, other[i], MNTNS));
+		assert(!se_k3_setns_own_locked(0, INC, other[i], MNTNS));
+	}
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+		assert(!se_k3_setns_own_locked(&k, INC, bad[i], MNTNS));
+}
+
+/* The setns target stash (shared_k3.h): the barrier reads the last file
+ * proc_ns_file saw, under the fault count it was written under. */
+static void ns_stash(void)
+{
+	const __u64 own = (__u64)NEWNS << 32 | MNTNS;
+	struct se_k3_ns_stash v = {};
+	__u64 faults = 0;
+	assert(se_k3_ns_target(&v, &faults) == 0);
+	se_k3_ns_note(&v, &faults, NEWNS, MNTNS);
+	/* Every check of the call, and no exit hook: it stays. */
+	assert(se_k3_ns_target(&v, &faults) == own);
+	assert(se_k3_ns_target(&v, &faults) == own);
+	/* The next setns: another namespace, then a pidfd. */
+	se_k3_ns_note(&v, &faults, NEWNS, MNTNS + 1);
+	assert(se_k3_ns_target(&v, &faults) == own + 1);
+	se_k3_ns_note(&v, &faults, NEWNS, MNTNS);
+	se_k3_ns_note(&v, &faults, 0, 0);
+	assert(se_k3_ns_target(&v, &faults) == 0 && faults == 0);
+	/* A failed write leaves {own} behind: it is not read. */
+	se_k3_ns_note(&v, &faults, NEWNS, MNTNS);
+	se_k3_ns_note(0, &faults, NEWNS, MNTNS + 1);
+	assert(faults == 1 && v.inum == MNTNS);
+	assert(se_k3_ns_target(&v, &faults) == 0);
+	/* A failure between this call's write and its check: sticky. */
+	se_k3_ns_note(&v, &faults, NEWNS, MNTNS);
+	assert(se_k3_ns_target(&v, &faults) == own);
+	faults++;
+	assert(se_k3_ns_target(&v, &faults) == 0);
+	/* No stash. */
+	assert(se_k3_ns_target(0, &faults) == 0);
+}
+
 /* The Audit -> Strict commit check. */
 static void commit_check(void)
 {
@@ -233,13 +335,13 @@ static void commit_check(void)
 	se_k3_sticky_locked(&k);
 	assert(se_k3_tainted_locked(&k, INC, 1));
 	/* Only a first publication clears the history. */
-	se_k3_reset_locked(&k, INC + 1);
+	se_k3_reset_locked(&k, INC + 1, MNTNS);
 	assert(!se_k3_tainted_locked(&k, INC + 1, 0));
 	assert(se_k3_tainted_locked(&k, INC, 0));
 	/* Null cells are safe. */
 	se_k3_taint_locked(0);
 	se_k3_sticky_locked(0);
-	se_k3_reset_locked(0, INC);
+	se_k3_reset_locked(0, INC, MNTNS);
 }
 
 int main(int argc, char **argv)
@@ -260,6 +362,10 @@ int main(int argc, char **argv)
 		{ "exec-fault-moved", exec_fault_moved },
 		{ "mapping-gate-fault", mapping_gate_fault },
 		{ "unevaluated-birth", unevaluated_birth },
+		{ "untracked-event", untracked_event },
+		{ "setns-own", setns_own },
+		{ "setns-kind", setns_kind },
+		{ "ns-stash", ns_stash },
 		{ "commit-check", commit_check },
 	};
 	if (argc != 2)

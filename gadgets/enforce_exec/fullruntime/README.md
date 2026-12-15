@@ -33,7 +33,8 @@ node runs (see [Shared engine: supported kernels](#shared-engine-supported-kerne
   not start at all (no Strict and no Audit bindings), rather than starting
   NotReady. `NodeEnforcer.Degraded` reports the Degraded inputs
   (fail-closed Degraded window, image ledger, refused adoption, revision
-  reports, verdict loss, overlay layout); they never fail `Ready`. A binding is
+  reports, verdict loss, overlay layout, recursion misses of the K3 setns
+  target stash); they never fail `Ready`. A binding is
   protected only if node `Ready` is nil and
   `SharedBindingStatus.Protected(committedGeneration)` is nil: not removed, no
   `Fault`, `Attached`, `RoutePublished` and not `WithdrawPending`, the
@@ -223,7 +224,9 @@ livepatch (`TAINT_LIVEPATCH` clear), and a readable identity (a
 lowercase-hex vmlinux BTF sha256, a non-empty release, a lowercase-hex GNU
 build-id). On arm64 the release must also be 6.0 or newer (check
 `min-release`): arm64 BPF trampolines, which BPF LSM needs, start at 6.0.
-Anything else is refused. No kernel build list takes part in the
+The kernel BTF must have `bool proc_ns_file(const struct file *)`, the
+target of the K3 setns stash's fexit (check `trace-target`; exec product
+only, `AdmitKernel` does not run it). Anything else is refused. No kernel build list takes part in the
 admission: the node reads the identity of every kernel (the BTF sha256 of
 `/sys/kernel/btf/vmlinux`, the GNU build-id from `/sys/kernel/notes` and the
 release from `uname -r`), refuses one it cannot read, and reports it (status
@@ -411,14 +414,14 @@ manifest of its architecture.
 
 | Profile | Image (local reference) | Arch | Manifest digest | Index digest |
 |---|---|---|---|---|
-| `g19pkg64` | `enforce-exec-shared:g19pkg64` | `amd64` | `sha256:3a67e874375b0969adeee52f1e885936fd9f4e4353276f42be3cb26244c7c10c` | `sha256:a523cd3e824e64b6755115b5650fbce359efdbfaa8782c322f1d75729bda6fc4` |
-| `g19pkg64` | `enforce-exec-shared:g19pkg64` | `arm64` | `sha256:d2484ed16495dc4bdcafbb3c73acaea630548996b34e4030c402bf6507471b7f` | `sha256:a523cd3e824e64b6755115b5650fbce359efdbfaa8782c322f1d75729bda6fc4` |
-| `g19pkg128` | `enforce-exec-shared:g19pkg128` | `amd64` | `sha256:8184a292dcf02e227f3bbfe6ee17a447b7b6c99d1fb875edebfacdaf06dee7be` | `sha256:f2008dd1baaff30f9d7623fec61deec6d1000103973f3db0ed1e98f348141300` |
-| `g19pkg128` | `enforce-exec-shared:g19pkg128` | `arm64` | `sha256:3b749170aaf5c7157d58b39ba5b0f8adf669031d1f5f572425e56ab188d3d290` | `sha256:f2008dd1baaff30f9d7623fec61deec6d1000103973f3db0ed1e98f348141300` |
-| `g19pkg256` | `enforce-exec-shared:g19pkg256` | `amd64` | `sha256:a81bc8762ae354049b054e7287bc15bed66af80ab95163388a37b36cf9079897` | `sha256:0523dc465cba6a4dd999d3a81958e722628254c78de92b987d79f3befa821b79` |
-| `g19pkg256` | `enforce-exec-shared:g19pkg256` | `arm64` | `sha256:a5d678e3f09530c32f9af9676e22c367f9fdce4b27c004da5d74c6abd0d17b8c` | `sha256:0523dc465cba6a4dd999d3a81958e722628254c78de92b987d79f3befa821b79` |
-| `g19pkg512` | `enforce-exec-shared:g19pkg512` | `amd64` | `sha256:367286f576208e905c5d947df1abab2c8e75cb6d060f2e13020dea138c6964ce` | `sha256:0105018c483d43519e6ce93ecb7ce1706e4f9faa4d7628969055464084790c26` |
-| `g19pkg512` | `enforce-exec-shared:g19pkg512` | `arm64` | `sha256:3da024b64abfb91a0f71120fdc121a3ae11e85cbc145c7448ae21a39b13ba0b1` | `sha256:0105018c483d43519e6ce93ecb7ce1706e4f9faa4d7628969055464084790c26` |
+| `g19pkg64` | `enforce-exec-shared:g19pkg64` | `amd64` | `sha256:180aaaa21889c9959e497c4c30ed4d47df954f3454f7ecec35cbefe3cbecdb26` | `sha256:b60ab8e6994590021e878c1421bf5856546149fe57f62ce19c18bf7c3763043d` |
+| `g19pkg64` | `enforce-exec-shared:g19pkg64` | `arm64` | `sha256:016e2124db035f5f5214af2c4bc8697105707652ca3f3e97cb5a3727bfa4b0ba` | `sha256:b60ab8e6994590021e878c1421bf5856546149fe57f62ce19c18bf7c3763043d` |
+| `g19pkg128` | `enforce-exec-shared:g19pkg128` | `amd64` | `sha256:909fd38064ca2a2d15636b470be8da481d9e93402c984c52598097342ff49fb3` | `sha256:c2ade38138c34d7b0896c06309f143d082adf1ab0634ad5b4772a3f7824595cc` |
+| `g19pkg128` | `enforce-exec-shared:g19pkg128` | `arm64` | `sha256:5f8c429b099fe7bfbb4eb53b8cb866b1ce24d847e301805c4c876e03483b4872` | `sha256:c2ade38138c34d7b0896c06309f143d082adf1ab0634ad5b4772a3f7824595cc` |
+| `g19pkg256` | `enforce-exec-shared:g19pkg256` | `amd64` | `sha256:a3cdf640f8952fce7f6e5569231a1e40d5729df81e3a650bfbbdfc97f5bb6f5a` | `sha256:4b426657fd5cfe5055289b66367a761fd8de5f4d0102cf5d99cf3009537cb713` |
+| `g19pkg256` | `enforce-exec-shared:g19pkg256` | `arm64` | `sha256:9dd41fddc1a5f534ff0b1389ba4a835e1cf756cb7e31d430d5a6407ea5dcfe1e` | `sha256:4b426657fd5cfe5055289b66367a761fd8de5f4d0102cf5d99cf3009537cb713` |
+| `g19pkg512` | `enforce-exec-shared:g19pkg512` | `amd64` | `sha256:84130712eaacc8c2e99ae7c0a2d3136bfbbc5ff7e5f7b1e0de6ae410e2da27f5` | `sha256:7d8f2b825b33431cb9c84feb95ea17e001532759644bad866e59c2ba484e8a86` |
+| `g19pkg512` | `enforce-exec-shared:g19pkg512` | `arm64` | `sha256:8bbcd91fb77ee14b6bf5bdd9d65aa5cbded9000e38256c7cf60912b8f76fa96c` | `sha256:7d8f2b825b33431cb9c84feb95ea17e001532759644bad866e59c2ba484e8a86` |
 
 The reference (tag) is not part of any digest.
 
@@ -488,15 +491,16 @@ The product kernel gate is exported for other BPF LSM sections
   refusal wraps both the `*KernelCheckError` (`errors.As`) and
   `ErrSharedNativeUnavailable`. `StartNode` and the product image admission
   run the same gate.
-- `AdmitKernel() (KernelIdentity, error)`: the same checks, for the other
+- `AdmitKernel() (KernelIdentity, error)`: the same checks except `trace-target`
+  (the functions only the exec product attaches to), for the other
   BPF LSM sections; a refusal is a bare `*KernelCheckError` (it does not
   wrap `ErrSharedNativeUnavailable`). Every kernel is admitted the same way.
 - `CheckKernelRuntime() error`: re-reads ftrace and the livepatch taint.
   Call it at every status computation; it is never cached.
 
 Every failure is a `*KernelCheckError` whose `Check` names the failed check
-(`arch`, `btf`, `release`, `min-release`, `build-id`, `bpf-lsm`, `ftrace`,
-`livepatch`) and whose message gives the reason. A read failure is a failed check, never
+(`arch`, `btf`, `release`, `min-release`, `build-id`, `bpf-lsm`,
+`trace-target`, `ftrace`, `livepatch`) and whose message gives the reason. A read failure is a failed check, never
 a pass. If `AdmitKernel` fails, the section must not load. If
 `CheckKernelRuntime` fails, the section is NotReady and counts as
 unprotected: ftrace off stops BPF trampolines, so it is detected, not
@@ -668,6 +672,18 @@ root or its mount tree: `chroot`, `pivot_root`, a new user namespace, a clone
 or `unshare` with `CLONE_NEWNS`, `setns` into a mount or user namespace (or
 with type 0), `mount`, `move_mount`, `umount` and the new mount API.
 
+The hooks that decide by syscall number (`capable`, for `unshare`, `setns`
+and the new mount API) read it as the kernel does, with
+`root_barrier_syscall_nr` returning the low 32 bits (`(int)orig_ax` on
+x86_64, `syscallno` on arm64). x86_64 dispatches on the low 32 bits of the
+number, so a call made with a bit in 32..63 set runs the same syscall; the
+barrier judges it the same, denying it for a covered task and counting it as
+an Audit fault. The x32 bit (30) and the compat handling are unchanged: an
+ia32 or x32 `CAP_SYS_ADMIN` syscall is judged `ROOT_BARRIER_COMPAT`.
+`TestSyscallNumberHighBits` in `gadgets/common/rootbarrier/kerneltest` pins
+this for `setns`, `unshare` and `fsopen`, under Strict and under Audit, with
+and without the high bit.
+
 - **Who is covered.** The barrier reads the exec verdict's own route state:
   a task is covered when its cgroup has an ACTIVE **Strict** route (an
   adopting or latched one included). An Audit route, no route, or a route
@@ -677,7 +693,8 @@ with type 0), `mount`, `move_mount`, `umount` and the new mount API.
   per exact cgroup, like the exec verdict
   ([Scope, runtime helpers and operator consent](#scope-runtime-helpers-and-operator-consent)).
 - **Programs.** Seven `rb_*` programs are in the pinned attach set
-  (`sharedCandidateAttachSet`, 15 trampoline links in all). The barrier's
+  (`sharedCandidateAttachSet`, 16 trampoline links in all, with the
+  `proc_ns_file` fexit of the K3 setns target). The barrier's
   `task_alloc` body runs inline in `opaque_real_owner_child_source_candidate`,
   right after the previous verdict check and before the birth claim: a
   denied clone takes no birth claim, TASK or WORK (only the D1 witness mark,
@@ -689,7 +706,22 @@ with type 0), `mount`, `move_mount`, `umount` and the new mount API.
   then a self-test that sees real operations denied. A failure is NotReady
   (`ErrSharedNodeNotReady`): the node does not start. The attach canary does
   not wait for the seven `rb_*` programs (their hooks do not fire during a
-  fork, exec and exit); the self-test proves each of them ran. After start,
+  fork, exec and exit); the self-test proves each of them ran. Nor does it
+  wait for the `proc_ns_file` fexit (so a `CanaryCommand` such
+  as `/bin/true` still starts the node): after the self-test the start
+  check makes one setns into the agent's own mount namespace on a thread
+  that exits after it, which the kernel refuses inside `mntns_install`
+  (the thread shares its fs), and requires that the program noted that
+  namespace in the thread's own entry of `real_owner_ns_stashes`
+  (`proveSharedSetnsStash`): this kernel's setns reaches
+  `proc_ns_file` (a kernel built with LTO could inline it). Before Linux
+  6.9 a pidfd cannot name a thread, so the check there is only that the
+  program's run count grew, which another task's call can also cause. The product
+  kernel gate refuses a kernel whose BTF has no
+  `bool proc_ns_file(const struct file *)` (`KernelCheckTraceTarget`): the
+  product object cannot load there, and the gate says why before any load.
+  It is a function of `fs/nsfs.c`, present on AL2023 6.1, 6.12 and 6.18
+  for x86_64 and aarch64. After start,
   each `rb_*` link is an attach receipt, checked on every `Ready`, and the
   ftrace and livepatch re-read at every `Ready` covers the barrier too.
   The start check adds preconditions to a product node: the agent needs
@@ -1314,6 +1346,14 @@ User-approved G025 capacity thresholds:
       incarnation, a task moved in from another bound cgroup),
       with taint_sequence, sticky and whether the cell is stamped for this
       incarnation (0 ok, 2 no such ACTIVE route, 5 auth, -1 invariant).
+      It copies only this incarnation's cell. An ACTIVE route of the
+      incarnation with a foreign cell is the invariant fault (-1), never
+      history: the first publication stamps the cell (`se_k3_reset_locked`)
+      under the route lock in the commit that makes the route ACTIVE, and
+      only `se_route_open_locked` (FREE → PREPARING) gives a slot a new
+      incarnation. A reply that is not stamped is refused in userspace as
+      `ErrSharedClassChangeUnstamped` (history unknown; it does not wrap
+      `ErrSharedClassChangeTainted`).
     - Commit (`se_k3_tainted_locked`, Audit → Strict only): refuses (10) a
       missing cell, a cell of another incarnation (also a route adopted by
       objects that predate the cell), sticky != 0, or a taint_sequence
@@ -1335,8 +1375,104 @@ User-approved G025 capacity thresholds:
       charged to: a tracked task's word and the sequence, an
       unverified TASK sticky, an untracked task the sequence. "Birth" is
       `real_owner_k3_unevaluated_birth`: sticky on the cgroup's Audit
-      route. `TestK3ExitTable` pins each row's code and checks that this
+      route, or the sequence when the forking task has no TASK
+      (`se_k3_untracked_locked`).
+      An untracked task (a runtime exec entry such as `kubectl exec`:
+      runc's stages and the command they start) never gains a TASK, and
+      neither does any task it forks, so the census counts all of them
+      while they are in the route's cgroup. Its unevaluated births and its root barrier setns
+      into the container's own mount namespace therefore move the
+      sequence, not sticky: a fork's parent is in the cgroup until
+      `cgroup_post_fork` links the child, and joining the namespace the
+      container's tasks already have gives the joining task no root, mount
+      or file it could not reach before, so nothing it hands on (an fd
+      passed to a tracked task) outlives it. The container's namespace is
+      the first publication's `init_mntns` (which the adoption verifies),
+      stamped in the K3 cell (`mntns`). The kind and inum of
+      the namespace a setns joins come from the file setns holds:
+      `proc_ns_file(file)` tells setns whether that file is a namespace
+      file, and its fexit (`real_owner_ns_file`) notes the file's namespace
+      (`ns_common` kind and inum) in the task's own storage, or nothing for
+      any other file. `real_owner_setns_target` reads it for the barrier
+      (`se_k3_ns_note` and `se_k3_ns_target` in `full/shared_k3.h`). The fd
+      table is never read: another task sharing it can change the fd after
+      setns took its file. Live history (`se_k3_setns_own_locked`) is:
+      - the container's own mount namespace, with nstype `CLONE_NEWNS`
+        (runc) or 0 (crun);
+      - with nstype 0, a network, IPC, UTS, PID, cgroup or time namespace.
+        A setns that names one of these types is never judged, under Audit
+        or Strict; with nstype 0 the barrier denies it under Strict and
+        here it moves the sequence.
+      A check reads only what its own setns noted:
+      - setns calls `proc_ns_file` before anything that checks a capability,
+        and again right before it runs the install operation that does. The
+        fexit notes every call, whatever the syscall, so nothing needs to
+        clear the note when setns returns: the next setns overwrites it
+        first. A compat (32-bit) setns overwrites it too, and its own
+        `CAP_SYS_ADMIN` checks never read it: the barrier judges every
+        `CAP_SYS_ADMIN` check of a compat syscall as
+        `ROOT_BARRIER_COMPAT`, sticky;
+      - `nativeattach.Rank` attaches the fexit before the barrier and
+        detaches it after;
+      - the trampoline still skips a TRACING program, with no fault, when
+        it re-enters on the same CPU (a task preempted inside it, under
+        `preempt=full` or `voluntary`; AL2023 6.12 and 6.18 build
+        `CONFIG_PREEMPT_DYNAMIC` with `PREEMPT_NONE` as the default, so only
+        a `preempt=` boot option makes this possible there). A setns whose
+        two runs were both skipped reads the note of an earlier one. The
+        kernel counts each skip in the program's `recursion_misses`. The
+        census reads the count after its reply (`sharedSetnsStashMisses`,
+        from the attach receipt) and any
+        miss, or a count it cannot read, is `ErrSharedClassChangeUnstamped`
+        (history unknown, switch refused). The count only grows, so this
+        lasts until the node restarts. A skip precedes the capable check it
+        misleads, so a census that reads 0 after its reply saw no misread
+        up to that reply. A misread after the reply is caught by the commit
+        token: a misread setns is judged as live history, which moves the
+        taint sequence under
+        the route lock (`se_k3_untracked_locked`, one step per judged
+        capable check), and the Audit → Strict commit compares the full
+        sequence with the census's token under the same lock, in the
+        critical section that commits (`se_k3_tainted_locked`). So no
+        window is left (`TestSharedNodeClassChangeEntryTokenAttached`);
+      - a storage helper can still fail (the task-storage busy lock). Every
+        failure bumps `real_owner_ns_faults`, and a note is read only under
+        the fault count it was written under, so one that a failed write
+        left behind is never read (a failure anywhere makes the notes of
+        calls in flight read 0: sticky, never a wrong target).
+      A setns into any other mount namespace (the host's, another
+      container's), into a user namespace, through a pidfd, or of a kind
+      that is not known stays sticky. The switch
+      is refused while such a task lives and allowed after the last one
+      exits. Every other root barrier operation (mount, unshare, a
+      namespace clone, chroot, pivot_root, a new user namespace) and every
+      event of a tracked task stays sticky. `TestK3ExitTable` pins each row's code and checks that this
       table names it.
+      Known limits:
+      - the census counts the tasks in the route's exact cgroup. A task that
+        left it under Audit, or was born outside it (`clone3` with
+        `CLONE_INTO_CGROUP`), is not counted, as it is not enforced under
+        Strict (gap 5, migration relabel): with no other history the switch
+        commits while that task still runs whatever Audit let it run. For an
+        exec entry's task that moves to a child or sibling cgroup or is born
+        in one, this is new: while its root barrier setns was sticky
+        history, the switch was refused
+        (`TestSharedNodeClassChangeCgroupLeaveLimitAttached`);
+      - a container with its own user namespace (a Kubernetes pod with
+        `hostUsers: false`): an exec joins that user namespace first or
+        last, which is sticky, with runc and with crun. Audit → Strict is
+        refused until the container restarts;
+      - a runtime or a tool that joins the mount namespace through a pidfd
+        (`nsenter --target` from util-linux 2.40, crun when no namespace of
+        the container's config has a path) is sticky: the target of a pidfd
+        is not proven. When the container shares the host's user namespace,
+        crun's pidfd call fails before any capability check and crun falls
+        back to nstype 0, which is live history;
+      - a recursion miss of `real_owner_ns_file` refuses Audit → Strict for every
+        container of the node until the agent restarts. With `preempt=full`
+        or `voluntary` a workload can cause it (a loop of setns into its own
+        mount namespace). Enforcement is not affected; the node reports it
+        in `NodeEnforcer.Degraded`, with the count.
 
       | Exit | Why Strict refuses | K3 action |
       |---|---|---|
@@ -1357,7 +1493,7 @@ User-approved G025 capacity thresholds:
       | `fork: source refusal` | birth admission fault, terminal fault, ENTRY, failed prepare, failed birth receipt or park | birth |
       | `fork: missing target` | the source's tail call missed | birth |
       | `fork: target failure` | the target constructed no TASK | birth |
-      | `root barrier` | chroot, pivot_root, user namespace, namespace clone, unshare or setns, mount operations | sticky where the class is read (`real_owner_root_barrier_coverage`); a Strict route is covered and denies |
+      | `root barrier` | chroot, pivot_root, user namespace, namespace clone, unshare or setns, mount operations | sticky where the class is read (`real_owner_root_barrier_coverage`), the sequence for a setns by an untracked task into the route's own mount namespace, or with nstype 0 into one that is neither a mount nor a user namespace (`se_k3_setns_own_locked`); a Strict route is covered and denies |
       | `mapping gate` | an executable mapping the gate denies | `em_k3_would_deny`: re-check, sticky; a Strict re-check denies (`se_k3_refuse_class`); a final pass never judges again (the Audit class decides), and both hook exits clamp a positive value to 0, because AL2023 6.12's verifier refuses an LSM exit of 1 that 6.18 proves unreachable |
 
       A terminal that fails before its commit keeps its receipt: the retry
@@ -1411,7 +1547,10 @@ User-approved G025 capacity thresholds:
     refuses if anything tainted the route after the census. Either
     refusal is `ErrSharedClassChangeTainted`. `errors.As` with
     `*SharedClassChangeTaintedError` gives the slot, the census and
-    whether the kernel commit refused (`Kernel`). It is not retryable
+    whether the kernel commit refused (`Kernel`). A census that cannot read
+    the route's own cell is not a refusal for history: it is an invariant
+    fault or `ErrSharedClassChangeUnstamped`, never
+    `ErrSharedClassChangeTainted`. It is not retryable
     while the history lasts: sticky for the container's life, a task
     taint for the task's. Nothing is committed and the last-good Audit
     route stays. A busy route is handled as for Strict → Audit, except
@@ -1430,6 +1569,11 @@ User-approved G025 capacity thresholds:
     still running, and the route read again after the failure is the
     same ACTIVE route (incarnation, cgroup, generation): that route is
     still in force. A free, foreign or not-ACTIVE route is returned without it.
+    The post-reply setns stash recursion miss read (`ErrSharedClassChangeUnstamped`
+    for a miss count, a read error or no reader) runs after the census reply,
+    so no publish was sent; it is returned through the same ACTIVE-route check,
+    so on a route still ACTIVE it too wraps `ErrSharedRevisionNotCommitted`
+    rather than reading as an unknown outcome that stays pending until restart.
   - Eligibility: `BindingSession.ClassChangeEligibility` runs the same
     census on the binding's published route and returns it, its verdict
     and the route's last class-change refusal (`ErrSharedClassChangeTainted`
@@ -2042,7 +2186,8 @@ link).
   validator (and only those; ordinary gadgets are unchanged) is attached by
   `pkg/operators/ebpf/nativeattach`: in a fixed order (`nativeattach.Rank`:
   task_free first (the release and the exec capsule's death retire), then the
-  `sched_process_exit` tp_btf, task_alloc, movement/cgroup/other hooks, then
+  `sched_process_exit` tp_btf, task_alloc, the `proc_ns_file`
+  fexit (the K3 setns target, before the root barrier), movement/cgroup/other hooks, then
   decision hooks: bprm_execve fexit, fentry, creds_for_exec,
   bprm_check_security), all-or-nothing. Stop closes the links in exact
   reverse, so every "attached before" also holds as "detached after": the
@@ -2280,7 +2425,10 @@ moved out of a Strict binding's cgroup into an unrouted cgroup is not
 enforced there: admission follows the current cgroup and the migration is not
 relabelled. Every published Strict binding reports
 `SharedBindingStatus.MigrationOutUnenforced` until the gap is closed. The
-label is a status, never a `Fault`. Admission's refusal of privileged and
+label is a status, never a `Fault`. The live mode switch has the same scope:
+a task that left an Audit route's cgroup is not counted by the class-change
+census, so Audit → Strict can commit while it runs (K3, "Known limits").
+Admission's refusal of privileged and
 cgroup-writable pods (U3) narrows who can migrate.
 
 **Gap 6, reload class (accepted).** A route's execution class is frozen at

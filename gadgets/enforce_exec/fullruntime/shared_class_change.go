@@ -78,6 +78,30 @@ var (
 // *SharedClassChangeTaintedError gives the counts.
 var ErrSharedClassChangeTainted = errors.New("class change from Audit to Strict refused: the route has Audit history (restart required)")
 
+// ErrSharedClassChangeUnstamped means the route's K3 history is unknown, not
+// tainted: the census read a K3 cell that does not belong to the route's
+// incarnation, or the setns target stash lost a call (a kernel recursion
+// miss of its program, sharedSetnsStashMisses, or misses that
+// cannot be read). It does not wrap ErrSharedClassChangeTainted (no restart
+// wording) and nothing is committed. Two sources, kept apart:
+//   - The stamping invariant (foreign cell): a product census never reads a
+//     cell of another incarnation. The first publication stamps the cell
+//     under the route lock in the same commit that makes the route ACTIVE,
+//     and the census reads the cell only for an ACTIVE route of that
+//     incarnation under that lock. A foreign cell there is the census's
+//     invariant fault, so in a product object this branch is unreachable.
+//   - The setns stash miss (reachable): the Go caller does receive this
+//     error when sharedSetnsStashMisses has no reader, errors, or reports a
+//     nonzero count (shared_product_commander, below).
+//
+// So the stamping invariant holds in the kernel, but a Go caller can still
+// get ErrSharedClassChangeUnstamped from the miss read. The miss read runs
+// after the census reply, so no publication was sent; the four returns pass
+// the error through active(...), so on a route still read ACTIVE it also
+// wraps ErrSharedRevisionNotCommitted: the switch committed nothing and the
+// Audit route is still in force, not an unknown outcome that stays pending.
+var ErrSharedClassChangeUnstamped = errors.New("class change census: the route's K3 history is unknown")
+
 // SharedClassChangeTaintedError is ErrSharedClassChangeTainted with the
 // census it was decided on. Kernel: the commit itself refused (the taint
 // sequence moved after the census, or the cell is stale); Census is then
@@ -321,6 +345,24 @@ func (c *productCommander) census(ctx context.Context, slot uint32, cgroup uint6
 	census, err := decodeSharedProductCensus(out)
 	if err != nil {
 		return census, active(err)
+	}
+	if !census.Stamped {
+		return SharedClassChangeCensus{}, active(fmt.Errorf("census: route slot %d: %w", slot, ErrSharedClassChangeUnstamped))
+	}
+	// After the census reply: a skip is counted before the capable check
+	// it misleads, and the counts only grow, so a zero read here proves no
+	// misread up to the reply (a read before the command would miss the
+	// ones during it). This read is still under the caller's slot lock, the
+	// same hold as the census and the commit.
+	if c.k3Misses == nil {
+		return SharedClassChangeCensus{}, active(fmt.Errorf("census: route slot %d: no setns stash recursion reader: %w", slot, ErrSharedClassChangeUnstamped))
+	}
+	misses, rerr := c.k3Misses()
+	if rerr != nil {
+		return SharedClassChangeCensus{}, active(fmt.Errorf("census: route slot %d: setns stash recursion misses: %w: %w", slot, rerr, ErrSharedClassChangeUnstamped))
+	}
+	if misses != 0 {
+		return SharedClassChangeCensus{}, active(fmt.Errorf("census: route slot %d: setns stash recursion misses %d: %w", slot, misses, ErrSharedClassChangeUnstamped))
 	}
 	return census, nil
 }

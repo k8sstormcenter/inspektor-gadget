@@ -673,7 +673,8 @@ static __always_inline int real_owner_commit_locked(
 		route->adopting = 1;
 		route->adopting_faults = 0;
 		/* K3: a new incarnation starts with no taint history. */
-		se_k3_reset_locked(k3, route->incarnation);
+		se_k3_reset_locked(k3, route->incarnation,
+				   (__u32)r->init_mntns);
 	}
 	return OPAQUE_REAL_CMD_OK;
 }
@@ -1933,8 +1934,10 @@ int opaque_real_adopt_finish(struct opaque_real_adopt_request *r)
  * route lock FIRST, then walks the cgroup's tasks once (as
  * opaque_real_adopt_finish does) and counts:
  *   untracked    no se_opaque_keys entry (ENTRY; an unevaluated birth's
- *                child too, but that birth bumps sticky, since the child
- *                joins its cgroup only after the bump);
+ *                child too: a tracked parent's birth bumps sticky, since
+ *                the child joins its cgroup only after the bump; an
+ *                untracked parent's moves the sequence, and this walk
+ *                counts the parent while it forks);
  *   tainted      the TASK taint word is set (shared_k3.h);
  *   quarantined  the TASK is QUARANTINED;
  *   unreadable   a TASK whose payload could not be read as this locator's
@@ -1987,13 +1990,23 @@ int opaque_real_route_census(struct opaque_real_route_census_request *r)
 	    route->cgroup_identity == cgroup && route->payload_slot == slot &&
 	    route->phase == SE_ROUTE_ACTIVE) {
 		live = 1;
-		sequence = k3->taint_sequence;
-		sticky = k3->sticky;
 		stamped = k3->incarnation == incarnation;
+		/* Only this incarnation's history: never a foreign cell's. */
+		if (stamped) {
+			sequence = k3->taint_sequence;
+			sticky = k3->sticky;
+		}
 	}
 	bpf_spin_unlock(&route->lock);
 	if (!live)
 		return OPAQUE_REAL_CMD_REFUSED;
+	/* The first publication stamps the cell (se_k3_reset_locked) under
+	 * the route lock in the commit that makes the route ACTIVE, and only
+	 * se_route_open_locked gives the slot a new incarnation (FREE ->
+	 * PREPARING): an ACTIVE route of this incarnation with a foreign cell
+	 * is an invariant fault, not history (unknown, never tainted). */
+	if (!stamped)
+		return OPAQUE_REAL_CMD_INVARIANT;
 	r->taint_sequence = sequence;
 	r->sticky = sticky;
 	r->stamped = stamped;

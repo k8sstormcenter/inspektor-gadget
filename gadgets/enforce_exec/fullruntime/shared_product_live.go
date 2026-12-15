@@ -114,7 +114,22 @@ func (n *NodeEnforcer) borrowSharedProductPublisher(gc operators.GadgetContext, 
 	if err := n.withImageIndex(p, maps[sharedImageBindingsMap]); err != nil {
 		return nil, errors.Join(err, p.Close())
 	}
-	return p.withBindings(maps["se_bindings"]).withRoots(maps[sharedBindingRootsMap]), nil
+	return p.withBindings(maps["se_bindings"]).withRoots(maps[sharedBindingRootsMap]).withSetnsStash(gc), nil
+}
+
+// withSetnsStash gives a class-change commander the recursion-miss reader of
+// the K3 setns target stash program. A missing program leaves the reader
+// failing: every census is then history unknown. Never nil.
+func (p *sharedLiveProductPublisher) withSetnsStash(gc operators.GadgetContext) *sharedLiveProductPublisher {
+	if cmd, ok := p.cmd.(*productCommander); ok && cmd.classChange {
+		var program ebpf.ProgramID
+		value, _ := gc.GetVar(operators.NativeAttachmentPrefix + sharedSetnsStashProgram)
+		if receipt, _ := value.(*operators.NativeAttachment); receipt != nil {
+			program = ebpf.ProgramID(receipt.ProgramID)
+		}
+		cmd.k3Misses = sharedSetnsStashMisses(program)
+	}
+	return p
 }
 
 // sharedBindingRootsMap is the binding root anchors (struct se_binding_root,

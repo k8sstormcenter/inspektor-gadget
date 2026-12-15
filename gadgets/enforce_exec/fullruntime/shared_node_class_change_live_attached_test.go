@@ -293,3 +293,63 @@ func TestSharedNodeClassChangeDrainAttached(t *testing.T) {
 		t.Fatalf("Strict -> Audit after the exec completed: %+v %v", state, err)
 	}
 }
+
+// TestSharedNodeClassChangeStashMissesAttached (#83 round 5): the live
+// commander reads the real recursion misses of the setns target
+// stash program (zero on this node), and a nonzero count (forced through the
+// reader: a real trampoline recursion miss cannot be provoked on demand)
+// makes the census history unknown: no eligibility, the Audit -> Strict
+// publish refused with ErrSharedClassChangeUnstamped (never
+// ErrSharedClassChangeTainted) the Audit route kept, and the node
+// Degraded with the reason (round 9).
+func TestSharedNodeClassChangeStashMissesAttached(t *testing.T) {
+	e := sharedClassChangeStart(t)
+	init := startSharedPipeInit(t, e.cgroup("miss"), "ig15-g019-m4-miss-init")
+	s := e.bind(init)
+	if _, err := s.Publish(e.ctx, sharedClassChangePolicy("miss", fullpolicy.Audit)); err != nil {
+		t.Fatalf("publish Audit (adoption): %v", err)
+	}
+	slot := s.Inspect().RouteSlot
+	sharedM4RequireAdopted(t, e.gc, slot)
+	publisher, err := e.node.livePublisher(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, _ := publisher.(*sharedLiveProductPublisher)
+	var cmd *productCommander
+	if live != nil {
+		cmd, _ = live.cmd.(*productCommander)
+	}
+	if cmd == nil || cmd.k3Misses == nil {
+		t.Fatalf("live publisher %T has no setns stash recursion reader", publisher)
+	}
+	real := cmd.k3Misses
+	if misses, err := real(); err != nil || misses != 0 {
+		t.Fatalf("setns stash recursion misses %d %v, want 0 read from the live programs", misses, err)
+	}
+	if el, err := s.ClassChangeEligibility(e.ctx); err != nil || !el.Eligible {
+		t.Fatalf("eligibility with no misses: %+v %v", el, err)
+	}
+	if err := e.node.k3MissesDegraded(); err != nil {
+		t.Fatalf("node Degraded with no misses: %v", err)
+	}
+	cmd.k3Misses = func() (uint64, error) {
+		misses, err := real()
+		return misses + 1, err
+	}
+	defer func() { cmd.k3Misses = real }()
+	_, err = s.ClassChangeEligibility(e.ctx)
+	_, perr := s.Publish(e.ctx, sharedClassChangePolicy("miss", fullpolicy.Enforce))
+	for _, err := range []error{err, perr} {
+		if !errors.Is(err, ErrSharedClassChangeUnstamped) || errors.Is(err, ErrSharedClassChangeTainted) {
+			t.Fatalf("with a stash recursion miss: %v, want ErrSharedClassChangeUnstamped only", err)
+		}
+	}
+	if route := mustRoute(t, publisher, slot); route.Class != sharedClassAudit {
+		t.Fatalf("route %+v after the refused switch, want Audit kept", route)
+	}
+	if err := e.node.Degraded(e.gc); err == nil || !strings.Contains(err.Error(), "skipped the K3 setns stash program 1 times") {
+		t.Fatalf("node Degraded with a miss: %v, want the K3 reason", err)
+	}
+	t.Logf("STASH MISSES: live reader 0, forced miss refused as unknown history, Audit kept")
+}

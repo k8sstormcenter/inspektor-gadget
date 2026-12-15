@@ -7,7 +7,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -662,6 +664,17 @@ func TestSharedClassChangeEligibilityMatchesPublish(t *testing.T) {
 			k.census = clean
 			edit(&k.census)
 			e, err := f.cmd.classChangeEligibility(t.Context(), 0, 100)
+			if name == "unstamped" {
+				// Unknown history, not Audit history: no census, no
+				// publish, and never the restart-required refusal.
+				_, perr := f.cmd.revise(t.Context(), 0, 100, sharedClassChangeTestPolicy(t, sharedClassStrict, 1, true))
+				for _, err := range []error{err, perr} {
+					if !errors.Is(err, ErrSharedClassChangeUnstamped) || errors.Is(err, ErrSharedClassChangeTainted) {
+						t.Fatalf("unstamped: %v, want ErrSharedClassChangeUnstamped only", err)
+					}
+				}
+				return
+			}
 			if err != nil || e.Census != k.census {
 				t.Fatalf("eligibility %+v %v", e, err)
 			}
@@ -696,6 +709,43 @@ func TestSharedClassChangeCensusDecode(t *testing.T) {
 	}
 }
 
+// A recursion miss of the setns target stash (or misses that cannot be
+// read, or no reader) makes every census history unknown: no eligibility,
+// no Audit -> Strict, never the restart-required refusal. The census
+// itself is clean, so only the miss check refuses.
+func TestSharedClassChangeStashRecursionMissesUnknown(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reader  func() (uint64, error)
+		stamped bool
+	}{
+		"miss":       {func() (uint64, error) { return 1, nil }, true},
+		"unreadable": {func() (uint64, error) { return 0, errors.New("EPERM") }, true},
+		"no reader":  {nil, true},
+		"unstamped":  {func() (uint64, error) { return 0, nil }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSharedCommanderFixture(t)
+			k := installSharedClassChangeKernel(t, f, sharedClassAudit)
+			k.census = SharedClassChangeCensus{Stamped: tc.stamped, TaintSequence: 9, Iterated: 4}
+			f.cmd.k3Misses = tc.reader
+			_, err := f.cmd.classChangeEligibility(t.Context(), 0, 100)
+			_, perr := f.cmd.revise(t.Context(), 0, 100, sharedClassChangeTestPolicy(t, sharedClassStrict, 1, true))
+			for _, err := range []error{err, perr} {
+				if !errors.Is(err, ErrSharedClassChangeUnstamped) || errors.Is(err, ErrSharedClassChangeTainted) {
+					t.Fatalf("%s: %v, want ErrSharedClassChangeUnstamped only", name, err)
+				}
+			}
+			// The miss read runs after the census reply, so the revise sent no
+			// publish and the ACTIVE Audit route is still in force: the revision
+			// error must prove not-committed, not an unknown outcome that stays
+			// pending until restart. (Eligibility is advisory, not a revision.)
+			if !errors.Is(perr, ErrSharedRevisionNotCommitted) || errors.Is(perr, errSharedPublishUnknown) {
+				t.Fatalf("%s: revise %v, want ErrSharedRevisionNotCommitted", name, perr)
+			}
+		})
+	}
+}
+
 // TestProductCommanderClassChangeCensusErrorNotCommitted: an Audit -> Strict
 // revision whose census fails, before staging (the pre-check) or after it
 // (the census right before the publish), committed nothing: the error wraps
@@ -724,6 +774,48 @@ func TestProductCommanderClassChangeCensusErrorNotCommitted(t *testing.T) {
 				t.Fatalf("censuses %d publishes %d used %v orphans %v staging %v", k.censuses, len(k.requests)-published, f.cmd.used, f.cmd.orphans, f.cmd.staging)
 			}
 		})
+	}
+}
+
+// #83 round 6: misses counted while the census command runs (two skips
+// and the host setns they let pass, all before the census reply) are
+// caught: the miss count is read after the reply.
+func TestSharedClassChangeStashMissDuringCensusUnknown(t *testing.T) {
+	f := newSharedCommanderFixture(t)
+	k := installSharedClassChangeKernel(t, f, sharedClassAudit)
+	k.census = SharedClassChangeCensus{Stamped: true, TaintSequence: 9, Iterated: 4}
+	var misses atomic.Uint64
+	f.cmd.k3Misses = func() (uint64, error) { return misses.Load(), nil }
+	k.onCensus = func(*sharedClassChangeKernel) { misses.Store(2) }
+	_, err := f.cmd.classChangeEligibility(t.Context(), 0, 100)
+	if !errors.Is(err, ErrSharedClassChangeUnstamped) || errors.Is(err, ErrSharedClassChangeTainted) {
+		t.Fatalf("a miss during the census: %v, want ErrSharedClassChangeUnstamped only", err)
+	}
+}
+
+// #83 round 9: recursion misses (or an unreadable count) refuse Audit to
+// Strict on the whole node, so the node reports them Degraded, with the
+// reason; a zero count and an object without the class change report nothing.
+func TestSharedClassChangeMissesDegraded(t *testing.T) {
+	for name, c := range map[string]struct {
+		classChange bool
+		misses      uint64
+		err         error
+		want        string
+	}{
+		"none":            {true, 0, nil, ""},
+		"missed":          {true, 3, nil, "skipped the K3 setns stash program 3 times"},
+		"unreadable":      {true, 0, errors.New("EPERM"), "EPERM"},
+		"no class change": {false, 3, nil, ""},
+	} {
+		f := newSharedCommanderFixture(t)
+		f.cmd.classChange = c.classChange
+		f.cmd.k3Misses = func() (uint64, error) { return c.misses, c.err }
+		n := &NodeEnforcer{host: &sharedHostState{live: &sharedLiveCandidate{publisher: &sharedLiveProductPublisher{productRoutePublisher: &productRoutePublisher{cmd: f.cmd}}}}}
+		err := n.k3MissesDegraded()
+		if (err != nil) != (c.want != "") || err != nil && (!strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "Audit to Strict switch refused on this node")) {
+			t.Errorf("%s: %v, want %q", name, err, c.want)
+		}
 	}
 }
 

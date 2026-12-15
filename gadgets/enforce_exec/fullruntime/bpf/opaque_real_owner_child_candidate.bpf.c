@@ -2805,8 +2805,114 @@ static __attribute__((noinline)) int d1_task_in_strict_cgroup(void)
  * the mount namespace. README, "Root barrier".
  *
  * Denials are counted (root_barrier_counters), not reported as verdict
- * events. noinline: off the caller's frame. */
-static __attribute__((noinline)) int real_owner_root_barrier_coverage(void)
+ * events. noinline: off the caller's frame. setns: the operation is a
+ * setns (K3: an untracked task's setns can move the taint sequence instead
+ * of sticky, se_k3_setns_own_locked). */
+#ifdef ENFORCE_EXEC_POOL_OPAQUE_PRODUCT_PUBLISHER_CANDIDATE
+/* K3: the namespace a setns installs, for se_k3_setns_own_locked.
+ * proc_ns_file(file) tells setns whether its file is a namespace file
+ * (nsfs). Its fexit notes, in the task's own storage, the kind and the inum
+ * of that file's namespace, or 0 for any other file (a pidfd). The fd table
+ * is never read: another task sharing it can change the fd after setns took
+ * its file; setns passes proc_ns_file the file it holds.
+ *
+ * A setns check the barrier judges always reads what this same setns noted
+ * (SYSCALL_DEFINE2(setns), Linux 6.1, 6.12 and 6.18):
+ *   - setns calls proc_ns_file on its file before anything that checks a
+ *     capability (only a bad fd returns earlier), so from then on the stash
+ *     is this call's. It calls it again in the condition that selects
+ *     validate_ns or validate_nsset, whose install operations make the
+ *     judged checks, with no statement in between. Every error path in
+ *     between (a type mismatch, check_setns_flags, prepare_nsset) returns
+ *     with no install;
+ *   - file and its namespace are the ones installed: setns holds the file,
+ *     and the namespace of an nsfs inode (i_private) never changes;
+ *   - nothing clears the stash when setns returns. It is read only by a
+ *     check of a later setns, which noted its own file first. The fexit
+ *     runs on every call, whatever the syscall or its ABI: a compat setns
+ *     (its CAP_SYS_ADMIN checks are ROOT_BARRIER_COMPAT, sticky, and never
+ *     read the stash) overwrites it too;
+ *   - the trampoline can still skip the program on a same-CPU recursion (no
+ *     fault here), which can leave the stash of an earlier setns if it
+ *     skips both calls: userspace refuses every census once its
+ *     recursion_misses are nonzero, read after the census reply
+ *     (sharedSetnsStashMisses), and a misread after that reply moves the
+ *     taint sequence, which the commit's token catches;
+ *   - a storage helper can still fail (the task-storage busy lock): that
+ *     bumps real_owner_ns_faults, and a stash is read only under the fault
+ *     count it was written under.
+ * The program is attached before rb_capable and detached after it
+ * (nativeattach.Rank): a setns that ran proc_ns_file before the attach has
+ * no stash: sticky. Task storage is the current task's own: no other task
+ * reads or writes it. */
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct se_k3_ns_stash);
+} real_owner_ns_stashes SEC(".maps");
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} real_owner_ns_faults SEC(".maps");
+static __always_inline __u64 *real_owner_ns_fault_count(void)
+{
+	__u32 zero = 0;
+	return bpf_map_lookup_elem(&real_owner_ns_faults, &zero);
+}
+/* Linux 6.18 moved the kind from ns->ops->type to ns->ns_type. */
+struct ns_common___se_type {
+	__u32 ns_type;
+} __attribute__((preserve_access_index));
+struct proc_ns_operations___se_type {
+	int type;
+} __attribute__((preserve_access_index));
+static __always_inline __u32 real_owner_ns_kind(struct ns_common *ns)
+{
+	struct ns_common___se_type *typed = (void *)ns;
+	if (bpf_core_field_exists(typed->ns_type))
+		return BPF_CORE_READ(typed, ns_type);
+	struct proc_ns_operations___se_type *ops =
+		(void *)BPF_CORE_READ(ns, ops);
+	return BPF_CORE_READ(ops, type);
+}
+SEC("fexit/proc_ns_file")
+int BPF_PROG(real_owner_ns_file, const struct file *file, int ret)
+{
+	__u64 *faults = real_owner_ns_fault_count();
+	struct se_k3_ns_stash *v = bpf_task_storage_get(
+		&real_owner_ns_stashes, bpf_get_current_task_btf(), 0,
+		BPF_LOCAL_STORAGE_GET_F_CREATE);
+	__u32 kind = 0, inum = 0;
+	/* A bool return: only its low byte is defined. i_private is a
+	 * namespace only for a namespace file. */
+	if (ret & 0xff) {
+		struct ns_common *ns = BPF_CORE_READ(file, f_inode, i_private);
+		kind = real_owner_ns_kind(ns);
+		inum = BPF_CORE_READ(ns, inum);
+	}
+	if (faults)
+		se_k3_ns_note(v, faults, kind, inum);
+	return 0;
+}
+/* The kind and inum this setns noted, or 0. noinline: only a setns pays
+ * for it. */
+static __attribute__((noinline)) __u64 real_owner_setns_target(void)
+{
+	__u64 *faults = real_owner_ns_fault_count();
+	struct se_k3_ns_stash *v = bpf_task_storage_get(
+		&real_owner_ns_stashes, bpf_get_current_task_btf(), 0, 0);
+	return faults ? se_k3_ns_target(v, faults) : 0;
+}
+#define REAL_OWNER_SETNS_TARGET() real_owner_setns_target()
+#else
+#define REAL_OWNER_SETNS_TARGET() 0
+#endif
+/* setns: 0 for another operation, 1 for a setns, 2 for a setns with
+ * nstype 0 or CLONE_NEWNS (the only ones that read the target). */
+static __attribute__((noinline)) int real_owner_root_barrier_coverage(int setns)
 {
 	__u64 cgroup = bpf_get_current_cgroup_id();
 	if (!cgroup)
@@ -2826,6 +2932,9 @@ static __attribute__((noinline)) int real_owner_root_barrier_coverage(void)
 		return 2;
 	/* K3: looked up before the lock (never under it). */
 	struct se_k3_route *k3 = real_owner_k3_lookup(slot);
+	__u64 key = (__u64)bpf_get_current_task_btf();
+	int untracked = setns && !bpf_map_lookup_elem(&se_opaque_keys, &key);
+	__u64 target = untracked && setns == 2 ? REAL_OWNER_SETNS_TARGET() : 0;
 	int coverage = 0;
 	bpf_spin_lock(&a->lock);
 	if ((__u32)loc != a->payload_slot ||
@@ -2839,12 +2948,24 @@ static __attribute__((noinline)) int real_owner_root_barrier_coverage(void)
 	else
 		/* Live mode switch K3: the barrier judges only an operation it
 		 * would deny, so an Audit route here is a root or mount
-		 * operation Strict refuses: sticky history (shared_k3.h). */
-		se_k3_sticky_locked(k3);
+		 * operation Strict refuses: sticky history (shared_k3.h),
+		 * the sequence for an untracked task's setns into the
+		 * route's own mount namespace, or with nstype 0 into a
+		 * namespace that is neither a mount nor a user one. */
+		se_k3_untracked_locked(
+			k3, untracked && se_k3_setns_own_locked(
+						 k3, a->incarnation,
+						 target >> 32, (__u32)target));
 	bpf_spin_unlock(&a->lock);
 	return coverage;
 }
-#define ROOT_BARRIER_COVERED(task) real_owner_root_barrier_coverage()
+/* Expanded only in root_barrier_judge, whose parameters `op` and `arg` name
+ * the operation and, for a setns, its nstype (TestK3SourcePins pins both;
+ * 0x20000 is CLONE_NEWNS). */
+#define ROOT_BARRIER_COVERED(task)                                      \
+	real_owner_root_barrier_coverage(op != ROOT_BARRIER_SETNS ? 0 : \
+					 !arg || arg == 0x20000	  ? 2 : \
+								    1)
 /* The task_alloc body runs inline in
  * opaque_real_owner_child_source_candidate, before the product allocates
  * any state for the child. */
@@ -4367,7 +4488,9 @@ real_owner_child_birth_stamp(struct task_struct *child)
  * into its cgroup, so a census between the two reads the moved sequence
  * and walks without the child, and a commit with that sequence would
  * pass. A rare constructor failure refusing Audit -> Strict for the
- * route's life fails closed. 1 denies. */
+ * route's life fails closed. A forking task with no TASK (a runtime exec
+ * entry, ENTRY) moves the sequence instead: the census counts it while it
+ * forks (se_k3_untracked_locked). 1 denies. */
 static __attribute__((noinline)) int real_owner_k3_unevaluated_birth(void)
 {
 	__u64 cgroup = bpf_get_current_cgroup_id();
@@ -4382,13 +4505,15 @@ static __attribute__((noinline)) int real_owner_k3_unevaluated_birth(void)
 	struct se_k3_route *k3 = real_owner_k3_lookup(slot);
 	if (!a)
 		return 0;
+	__u64 key = (__u64)bpf_get_current_task_btf();
+	int untracked = !bpf_map_lookup_elem(&se_opaque_keys, &key);
 	bpf_spin_lock(&a->lock);
 	int live = a->incarnation && a->incarnation == (__u32)(loc >> 32) &&
 		   a->cgroup_identity == cgroup &&
 		   a->phase == SE_ROUTE_ACTIVE && !a->adopting;
 	int d = se_k3_audit_recheck(live, live, a->execution_class, 1);
 	if (d == SE_K3_AUDIT)
-		se_k3_sticky_locked(k3);
+		se_k3_untracked_locked(k3, untracked);
 	bpf_spin_unlock(&a->lock);
 	return d == SE_K3_DENY;
 }
@@ -7701,7 +7826,7 @@ static __always_inline void real_owner_capsule_stat(__u32 index)
  * settled exactly like a skipped exit: by the stale-frame heal at the task's
  * next exec begin or by task_free (the receipt stays pending: fail closed). */
 #if defined(__TARGET_ARCH_x86)
-#define REAL_OWNER_SYSCALL_NR(regs) ((regs)->orig_ax)
+#define REAL_OWNER_SYSCALL_NR(regs) ((int)(regs)->orig_ax)
 static __always_inline int real_owner_exec_syscall(long nr)
 {
 	return nr == 59 || nr == 322 || nr == 11 || nr == 358 ||

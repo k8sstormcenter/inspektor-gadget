@@ -144,8 +144,8 @@ func TestSharedNodeM2Attached(t *testing.T) {
 		}
 	}()
 	receipts := node.host.live.receipts
-	if len(receipts) != 20 { // S1: 6 BPF LSM links + 5 tracepoint links (+ the sched_process_fork witness, the two sys_exit programs merged into one), the 7 root barrier links and the 2 mapping gate links
-		t.Fatalf("receipts %d, want 15 trampoline + 5 probe links", len(receipts))
+	if len(receipts) != 21 { // S1: 6 BPF LSM links + 5 tracepoint links (+ the sched_process_fork witness, the two sys_exit programs merged into one), the 7 root barrier links, the 2 mapping gate links and the 2 mntns_install links (K3 setns target)
+		t.Fatalf("receipts %d, want 16 trampoline + 5 probe links", len(receipts))
 	}
 	// The capsule's death retire (lsm/task_free) attaches before the capsule
 	// terminal, so no capsule exists without its retire.
@@ -250,5 +250,5 @@ func TestSharedNodeM2Attached(t *testing.T) {
 	if s := session.Inspect(); !errors.Is(s.Fault, ErrSharedNativeUnavailable) {
 		t.Fatalf("Inspect after stop: %+v", s)
 	}
-	t.Log("PASS: M2 StartNode 11 links (S1) (task_free, exit, task_alloc order; capsule free before terminal), product reaper, bind, live Inspect, Ready unavailable, full cleanup")
+	t.Log("PASS: M2 StartNode 21 links (task_free, exit, task_alloc order; capsule free before terminal), product reaper, bind, live Inspect, Ready unavailable, full cleanup")
 }

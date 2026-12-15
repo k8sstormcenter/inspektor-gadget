@@ -25,7 +25,7 @@ func TestK3Contract(t *testing.T) {
 	scenarios := []string{
 		"recheck", "admission-entry", "admission-fault-tracked",
 		"admission-fault-untracked", "admission-fault-fallback", "admission-fault-flip", "admission-fault-frozen", "exec-fault-moved",
-		"mapping-gate-publish-between", "mapping-gate-fault", "unevaluated-birth", "commit-check",
+		"mapping-gate-publish-between", "mapping-gate-fault", "unevaluated-birth", "untracked-event", "setns-own", "setns-kind", "ns-stash", "commit-check",
 	}
 	for _, optimization := range []string{"-O0", "-O2"} {
 		t.Run(optimization, func(t *testing.T) {
@@ -82,9 +82,9 @@ func TestK3SourcePins(t *testing.T) {
 		"unpinned frozen fault records its route":            {capsule, "if (ir == SE_ROUTE_AUDIT_FAULT)\n\t\t\t\tSE_CAP_K3_FROZEN_FAULT_ROUTE_LOCKED(\n\t\t\t\t\tclaim, &c->owner.token);\n\t\t\tbpf_spin_unlock(&ia->lock);", 1},
 		"pinned frozen fault records its route":              {capsule, "if (r == SE_ROUTE_AUDIT_FAULT)\n\t\t\tSE_CAP_K3_FROZEN_FAULT_ROUTE_LOCKED(claim,\n\t\t\t\t\t\t\t    &c->owner.token);\n\t\tbpf_spin_unlock(&a->lock);", 1},
 		"admission runs on a fault and an owned Audit claim": {verdict, "if (r == SE_ROUTE_AUDIT_FAULT ||\n\t    (r == SE_ROUTE_OWNED && claim->execution_class == 1))", 1},
-		"unevaluated birth re-checks and bumps":              {verdict, "int d = se_k3_audit_recheck(live, live, a->execution_class, 1);\n\tif (d == SE_K3_AUDIT)\n\t\tse_k3_sticky_locked(k3);\n\tbpf_spin_unlock(&a->lock);\n\treturn d == SE_K3_DENY;", 1},
+		"unevaluated birth re-checks and bumps":              {verdict, "int d = se_k3_audit_recheck(live, live, a->execution_class, 1);\n\tif (d == SE_K3_AUDIT)\n\t\tse_k3_untracked_locked(k3, untracked);\n\tbpf_spin_unlock(&a->lock);\n\treturn d == SE_K3_DENY;", 1},
 		"target denies an unevaluated Strict birth":          {verdict, "if (SE_SETTLE_RESULT(result) && real_owner_k3_unevaluated_birth()) {", 1},
-		"root barrier Audit is sticky":                       {verdict, "operation Strict refuses: sticky history (shared_k3.h). */\n\t\tse_k3_sticky_locked(k3);", 1},
+		"root barrier Audit is sticky":                       {verdict, "operation Strict refuses: sticky history (shared_k3.h),\n\t\t * the sequence for an untracked task's setns into the\n\t\t * route's own mount namespace, or with nstype 0 into a\n\t\t * namespace that is neither a mount nor a user one. */", 1},
 		"frozen Audit under Strict is sticky":                {verdict, "#define SE_CAP_K3_FROZEN_AUDIT_UNDER_STRICT_LOCKED(a, k3) \\\n\tse_k3_sticky_locked(k3)", 1},
 		"mapping gate re-checks and bumps":                   {gate, "int r = se_k3_audit_recheck(live && a->incarnation == incarnation, live,\n\t\t\t\t    a->execution_class, final);\n\tif (r == SE_K3_AUDIT)\n\t\tse_k3_sticky_locked(k3);", 1},
 		"mapping gate faults never deny":                     {gate, "if (!c)\n\t\treturn se_k3_gate_fault(final);", 1},
@@ -100,7 +100,14 @@ func TestK3SourcePins(t *testing.T) {
 		"terminal taints under the route lock":      {completion, "if (taint)\n\t\tse_k3_taint_locked(k3);", 1},
 		"child inherits the parent's word":          {inherit, "born->k3_taint = SE_K3_TASK_TAINTED;", 1},
 		"commit checks the cell":                    {product, "return se_k3_tainted_locked(k3, route->incarnation, r->taint_sequence);", 1},
-		"first publication resets the cell":         {product, "se_k3_reset_locked(k3, route->incarnation);", 1},
+		"first publication resets the cell":         {product, "se_k3_reset_locked(k3, route->incarnation,\n\t\t\t\t   (__u32)r->init_mntns);", 1},
+		// SUB-10616: a census copies only this incarnation's cell, and a
+		// foreign cell on an ACTIVE route is the invariant fault (unknown,
+		// never tainted); the first publication stamps the cell in the
+		// commit that makes the route ACTIVE (pin above).
+		"census reads only its own cell":            {product, "if (stamped) {\n\t\t\tsequence = k3->taint_sequence;\n\t\t\tsticky = k3->sticky;\n\t\t}", 1},
+		"census faults on a foreign cell":           {product, "\tif (!stamped)\n\t\treturn OPAQUE_REAL_CMD_INVARIANT;", 1},
+		"first publication stamps on ACTIVE":        {product, "se_route_commit_publish_locked(route, b, real_owner_record(record));\n\tif (first) {\n\t\troute->adopting = 1;\n\t\troute->adopting_faults = 0;\n\t\t/* K3: a new incarnation starts with no taint history. */\n\t\tse_k3_reset_locked(k3, route->incarnation,", 1},
 		"census command":                            {product, "SEC(\"syscall.s\")\nint opaque_real_route_census(struct opaque_real_route_census_request *r)", 1},
 		"census counts a foreign charge unreadable": {product, "if (!meta || !payload || meta->locator != locator ||\n\t\t    meta->account_slot != slot ||\n\t\t    meta->account_incarnation != incarnation) {\n\t\t\tunreadable++;", 1},
 	} {
@@ -128,6 +135,7 @@ func TestK3ExitTable(t *testing.T) {
 	completion := read("../full/shared_pool_opaque_exec_work_completion_candidate.h")
 	execTx := read("../full/shared_exec.h")
 	readme := read("README.md")
+	barrier := read("../../common/root_barrier.h")
 	type pin struct {
 		src, text string
 		n         int
@@ -151,7 +159,29 @@ func TestK3ExitTable(t *testing.T) {
 		{completion, "return success && (tx->known_deny || tx->global_unknown ||\n\t\t\t   tx->hard_fault || tx->conflicts);", 1},
 		{completion, "if (taint)\n\t\tse_k3_taint_locked(k3);", 1},
 	}
-	birth := pin{verdict, "int d = se_k3_audit_recheck(live, live, a->execution_class, 1);\n\tif (d == SE_K3_AUDIT)\n\t\tse_k3_sticky_locked(k3);", 1}
+	birth := pin{verdict, "int untracked = !bpf_map_lookup_elem(&se_opaque_keys, &key);\n\tbpf_spin_lock(&a->lock);\n\tint live = a->incarnation && a->incarnation == (__u32)(loc >> 32) &&\n\t\t   a->cgroup_identity == cgroup &&\n\t\t   a->phase == SE_ROUTE_ACTIVE && !a->adopting;\n\tint d = se_k3_audit_recheck(live, live, a->execution_class, 1);\n\tif (d == SE_K3_AUDIT)\n\t\tse_k3_untracked_locked(k3, untracked);", 1}
+	// Only a setns of an untracked task moves the sequence: the macro
+	// expands in root_barrier_judge, whose parameter op names the
+	// operation; every other operation and every tracked task is sticky.
+	k3h := read("../full/shared_k3.h")
+	rootBarrier := []pin{
+		{verdict, "int untracked = setns && !bpf_map_lookup_elem(&se_opaque_keys, &key);\n\t__u64 target = untracked && setns == 2 ? REAL_OWNER_SETNS_TARGET() : 0;\n\tint coverage = 0;\n\tbpf_spin_lock(&a->lock);", 1},
+		{verdict, "se_k3_untracked_locked(\n\t\t\tk3, untracked && se_k3_setns_own_locked(\n\t\t\t\t\t\t k3, a->incarnation,\n\t\t\t\t\t\t target >> 32, (__u32)target));", 1},
+		// The target is the namespace of the file setns holds, noted by
+		// proc_ns_file's fexit on every call (no syscall filter: a compat
+		// setns overwrites it too), read only under the fault count it
+		// was written under; never the fd table. A bool return is masked,
+		// and i_private is read only for a namespace file.
+		{verdict, "SEC(\"fexit/proc_ns_file\")\nint BPF_PROG(real_owner_ns_file, const struct file *file, int ret)\n{\n\t__u64 *faults = real_owner_ns_fault_count();\n\tstruct se_k3_ns_stash *v = bpf_task_storage_get(\n\t\t&real_owner_ns_stashes, bpf_get_current_task_btf(), 0,\n\t\tBPF_LOCAL_STORAGE_GET_F_CREATE);\n\t__u32 kind = 0, inum = 0;", 1},
+		{verdict, "if (ret & 0xff) {\n\t\tstruct ns_common *ns =\n\t\t\tBPF_CORE_READ(file, f_inode, i_private);\n\t\tkind = real_owner_ns_kind(ns);\n\t\tinum = BPF_CORE_READ(ns, inum);\n\t}\n\tif (faults)\n\t\tse_k3_ns_note(v, faults, kind, inum);\n\treturn 0;", 1},
+		{verdict, "\treturn faults ? se_k3_ns_target(v, faults) : 0;", 1},
+		{k3h, "\tif (!v || v->faults != se_k3_ns_faults(faults))\n\t\treturn 0;\n\treturn (__u64)v->kind << 32 | v->inum;", 1},
+		{verdict, "0x6e736673", 0},
+		{verdict, "count.counter", 0},
+		{verdict, "#define ROOT_BARRIER_COVERED(task)                                      \\\n\treal_owner_root_barrier_coverage(op != ROOT_BARRIER_SETNS ? 0 : \\\n\t\t\t\t\t !arg || arg == 0x20000\t  ? 2 : \\\n\t\t\t\t\t\t\t\t    1)", 1},
+		{barrier, "root_barrier_judge(void *ctx, enum root_barrier_op op, __u64 arg)\n{\n\t// A prefixed name: the predicate expands here, in this scope. 64 bits,\n\t// so that a wide value is a fault and not truncated to \"not covered\".\n\t__u64 root_barrier_coverage_value =\n\t\tROOT_BARRIER_COVERED(bpf_get_current_task_btf());", 1},
+		{barrier, "return root_barrier_judge(ctx, ROOT_BARRIER_SETNS,", 1},
+	}
 	rows := map[string][]pin{
 		"exec: admission fault": {
 			{verdict, "if (r == SE_ROUTE_AUDIT_FAULT ||\n\t    (r == SE_ROUTE_OWNED && claim->execution_class == 1))", 1},
@@ -208,9 +238,7 @@ func TestK3ExitTable(t *testing.T) {
 			{verdict, "if (SE_SETTLE_RESULT(result) && real_owner_k3_unevaluated_birth()) {", 1},
 			birth,
 		},
-		"root barrier": {
-			{verdict, "operation Strict refuses: sticky history (shared_k3.h). */\n\t\tse_k3_sticky_locked(k3);", 1},
-		},
+		"root barrier": rootBarrier,
 		"mapping gate": {
 			{gate, "if (r == SE_K3_AUDIT)\n\t\tse_k3_sticky_locked(k3);", 1},
 			{judge, "int k3 = se_k3_refuse_class(em_k3_would_deny(c, final), class);", 1},
@@ -245,5 +273,25 @@ func TestK3ExitTable(t *testing.T) {
 	}
 	if got != len(rows) {
 		t.Errorf("README K3 exit table has %d rows, the test pins %d", got, len(rows))
+	}
+}
+
+// TestSyscallNumberTruncationPinned (no kernel): the x86 syscall-number
+// readers truncate to a signed 32-bit value, so a number with a bit in
+// 32..63 set (which the kernel ignores) is judged the same as its low 32
+// bits. gadgets/common/root_barrier.h is shared with node-agent and compared
+// byte for byte by its forkdrift check; keep the line and comment identical.
+func TestSyscallNumberTruncationPinned(t *testing.T) {
+	for path, want := range map[string]string{
+		"../../common/root_barrier.h":                 "// The kernel dispatches on the low 32 bits only (syscall_get_nr).\n\treturn (int)BPF_CORE_READ(regs, orig_ax);",
+		"bpf/opaque_real_owner_child_candidate.bpf.c": "#define REAL_OWNER_SYSCALL_NR(regs) ((int)(regs)->orig_ax)",
+	} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("%s does not truncate the syscall number; want %q", path, want)
+		}
 	}
 }

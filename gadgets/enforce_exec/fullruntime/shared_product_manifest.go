@@ -15,14 +15,14 @@ package fullruntime
 // map and program name sets of the shared product object, generated from
 // the product objects of every architecture (the name sets are identical
 // across architectures) with sha256:
-//   - amd64 3c12a3d9d9bc8d61594db37863ebab78aa526944db29c21685982ffa5ccc4a7e
-//   - amd64 498a7d783974580642537ecd1142c533772dc1a424b2670548969b5c15aedb4a
-//   - amd64 79f2b7fc06e7c236573c2c1fdb99016e4b37de56a1ca03feec045c0b5fb789c9
-//   - amd64 ccec2e5c8ba017c80326539c210a112c86120e802e66b6d46f36369f4b9c085e
-//   - arm64 3e86becccb9de832fc8c8c58892667a252e34aa4b5593ea6cb70b1287f396251
-//   - arm64 73ce6e38787c4ce2751048edefd58d5a5945fdc2939545f3e8fce853065b6c03
-//   - arm64 a91f2a855c1058ae1425d83dbd9fe590bf38c41ca48df8432dfba1edb7788625
-//   - arm64 c1f592008c91375e00502fd4e503fb4c9d3f6af3290239fb0664a1de7fcf1be0
+//   - amd64 5962c216d08ee1fda61233d28fdd7552eea95b83af2234b0dcab801fea2f7a89
+//   - amd64 6c6f8a7e136b791e053048028d7b2045b7d13d04b6e06ae9a4da94ffaccf0922
+//   - amd64 bbb3e1397517763d4a27e6b0b523b0927012ad85a28d451215228982b2a93c28
+//   - amd64 bd3fcbbc570e8cbbbb381aa8852b027ec81b5f29abd2e39c5536b115ff879582
+//   - arm64 781f3f30dbacf17327beab243ddc2ea1bd00a7b31082194b8fb8933bf474e593
+//   - arm64 8061cbfd06167031b9e37a9ae04b1cfdc4398a44b3f99eccf00d7a34944305df
+//   - arm64 8b975639e5385f84ed5918dcbdcb254416c0cc734c79cec26935849e09a97388
+//   - arm64 dd42a09ff33218c39d9d9b04bfdfc66417e5aa1ce6b88a787063c57e807c7032
 //
 // Product admission refuses any other name set (validateSharedProductManifest).
 var sharedProductManifestMaps = []string{
@@ -77,6 +77,8 @@ var sharedProductManifestMaps = []string{
 	"opaque_real_verdict_counters",
 	"opaque_real_verdict_events",
 	"opaque_real_work_sync",
+	"real_owner_ns_faults",
+	"real_owner_ns_stashes",
 	"root_barrier_counters",
 	"root_barrier_faults",
 	"root_barrier_probe",
@@ -177,6 +179,7 @@ var sharedProductManifestPrograms = []string{
 	"real_owner_capsule_begin",
 	"real_owner_capsule_free",
 	"real_owner_capsule_terminal",
+	"real_owner_ns_file",
 	"se_command",
 	"se_publication_arm",
 }

@@ -217,7 +217,7 @@ func TestSharedCandidateMergedMetadataDeclaration(t *testing.T) {
 	for _, target := range sharedCandidateAttachSet {
 		perHook[target]++
 	}
-	if fmt.Sprint(perHook) != fmt.Sprint(candidateAttachPerHook) || len(sharedCandidateAttachSet) != 15 {
+	if fmt.Sprint(perHook) != fmt.Sprint(candidateAttachPerHook) || len(sharedCandidateAttachSet) != 16 {
 		t.Fatalf("product attach set per hook %v, pinned %v", perHook, candidateAttachPerHook)
 	}
 	disabled := candidateDisabled(merged)
@@ -790,7 +790,7 @@ func TestSharedStartNodeQualifiedLoadsOneCollection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if host.runs != 1 || len(host.attached) != 20 || len(n.host.live.receipts) != 20 { // S1: + the tp_btf/sched_process_fork witness, - the merged failure terminal; + the 7 root barrier links; + the 2 mapping gate links
+	if host.runs != 1 || len(host.attached) != 21 || len(n.host.live.receipts) != 21 { // S1: + the tp_btf/sched_process_fork witness, - the merged failure terminal; + the 7 root barrier links; + the 2 mapping gate links; + the 2 mntns_install links (setns target)
 		t.Fatalf("runs=%d attached=%d receipts=%d", host.runs, len(host.attached), len(n.host.live.receipts))
 	}
 	if n.host.live.reaper == nil || n.host.live.reaper.reaper != host.reaper {

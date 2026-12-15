@@ -148,7 +148,7 @@ func TestProductPublisherSourcePins(t *testing.T) {
 		{"stage size class from the profile", "if (!config || r->reserved || slot >= config->objects ||\n" +
 			"\t    se_object_range(config, slot, &size_class, &base))"},
 		{"first publication sets the marker in the commit block", "se_route_commit_publish_locked(route, b, real_owner_record(record));\n" +
-			"\tif (first) {\n\t\troute->adopting = 1;\n\t\troute->adopting_faults = 0;\n\t\t/* K3: a new incarnation starts with no taint history. */\n\t\tse_k3_reset_locked(k3, route->incarnation);\n\t}"},
+			"\tif (first) {\n\t\troute->adopting = 1;\n\t\troute->adopting_faults = 0;\n\t\t/* K3: a new incarnation starts with no taint history. */\n\t\tse_k3_reset_locked(k3, route->incarnation,\n\t\t\t\t   (__u32)r->init_mntns);\n\t}"},
 		{"revision only when not adopting", "route->payload_slot != r->slot || route->adopting != 0 ||"},
 		{"recycle through the WORK-aware adapter", "int result = se_owk_route_recycle(slot, &binding->state);"},
 		{"recycle clears the marker on the FREE route", "int clear = route->phase == SE_ROUTE_FREE && !route->early_claims &&\n" +

@@ -129,3 +129,20 @@ func TestKernelCheckErrorNilSafe(t *testing.T) {
 		t.Fatalf("nil Err Error() = %q", got)
 	}
 }
+
+// TestAdmitKernelWithoutTraceTargets (#83 round 9): a kernel without the
+// exec product's fentry/fexit targets is admitted for the other sections
+// (AdmitKernel) and refused by the exec product gate only.
+func TestAdmitKernelWithoutTraceTargets(t *testing.T) {
+	k := arbitraryProductKernel()
+	k.traceTargetsErr = errors.New("kernel BTF has no traceable proc_ns_file")
+	useProductKernel(t, k)
+	if got, err := AdmitKernel(); err != nil || got.Release != k.release {
+		t.Fatalf("AdmitKernel: %+v %v, want admitted", got, err)
+	}
+	_, err := SharedProductKernel()
+	var kerr *KernelCheckError
+	if !errors.As(err, &kerr) || kerr.Check != KernelCheckTraceTarget || !errors.Is(err, ErrSharedNativeUnavailable) {
+		t.Fatalf("SharedProductKernel: %v, want refused on %s", err, KernelCheckTraceTarget)
+	}
+}

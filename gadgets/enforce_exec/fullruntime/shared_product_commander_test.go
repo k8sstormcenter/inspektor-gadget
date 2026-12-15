@@ -84,6 +84,7 @@ func newSharedCommanderFixtureFor(t *testing.T, p SharedProfile) *sharedCommande
 		adoptState: &sharedFakeBytesMap{size: sharedProductAdoptStateBytes},
 	}
 	f.cmd = newProductCommander(control, f.routes, f.objects, f.adoptState, p)
+	f.cmd.k3Misses = func() (uint64, error) { return 0, nil }
 	return f
 }
 

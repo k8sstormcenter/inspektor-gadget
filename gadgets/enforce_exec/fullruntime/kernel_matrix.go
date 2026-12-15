@@ -42,16 +42,16 @@ var sharedProductArches = []string{"amd64", "arm64"}
 // testdata/shared_product_objects.tsv mirrors them.
 var sharedProductObjects = map[string]map[string]string{
 	"amd64": {
-		"g19pkg64":  "498a7d783974580642537ecd1142c533772dc1a424b2670548969b5c15aedb4a",
-		"g19pkg128": "ccec2e5c8ba017c80326539c210a112c86120e802e66b6d46f36369f4b9c085e",
-		"g19pkg256": "79f2b7fc06e7c236573c2c1fdb99016e4b37de56a1ca03feec045c0b5fb789c9",
-		"g19pkg512": "3c12a3d9d9bc8d61594db37863ebab78aa526944db29c21685982ffa5ccc4a7e",
+		"g19pkg64":  "bd3fcbbc570e8cbbbb381aa8852b027ec81b5f29abd2e39c5536b115ff879582",
+		"g19pkg128": "5962c216d08ee1fda61233d28fdd7552eea95b83af2234b0dcab801fea2f7a89",
+		"g19pkg256": "bbb3e1397517763d4a27e6b0b523b0927012ad85a28d451215228982b2a93c28",
+		"g19pkg512": "6c6f8a7e136b791e053048028d7b2045b7d13d04b6e06ae9a4da94ffaccf0922",
 	},
 	"arm64": {
-		"g19pkg64":  "a91f2a855c1058ae1425d83dbd9fe590bf38c41ca48df8432dfba1edb7788625",
-		"g19pkg128": "3e86becccb9de832fc8c8c58892667a252e34aa4b5593ea6cb70b1287f396251",
-		"g19pkg256": "73ce6e38787c4ce2751048edefd58d5a5945fdc2939545f3e8fce853065b6c03",
-		"g19pkg512": "c1f592008c91375e00502fd4e503fb4c9d3f6af3290239fb0664a1de7fcf1be0",
+		"g19pkg64":  "dd42a09ff33218c39d9d9b04bfdfc66417e5aa1ce6b88a787063c57e807c7032",
+		"g19pkg128": "8061cbfd06167031b9e37a9ae04b1cfdc4398a44b3f99eccf00d7a34944305df",
+		"g19pkg256": "781f3f30dbacf17327beab243ddc2ea1bd00a7b31082194b8fb8933bf474e593",
+		"g19pkg512": "8b975639e5385f84ed5918dcbdcb254416c0cc734c79cec26935849e09a97388",
 	},
 }
 
@@ -232,7 +232,7 @@ func liveSharedImageOverlayLayout() (uint32, error) {
 
 // verifySharedCandidateKernel admits the qualified candidate's kernel
 // (qualification builds only) on the product gate's checks
-// (admitKernelIdentity). The canary negative test may skip the LSM-list
+// (admitExecKernel). The canary negative test may skip the LSM-list
 // check (sharedSkipLSMListGate) to show that the startup canary alone
 // refuses a kernel whose BPF LSM programs never run.
 func verifySharedCandidateKernel() error {
@@ -240,7 +240,7 @@ func verifySharedCandidateKernel() error {
 	if sharedSkipLSMListGate() {
 		p.lsm = func() (string, error) { return "bpf", nil }
 	}
-	_, err := admitKernelIdentity(p)
+	_, err := admitExecKernel(p)
 	return err
 }
 
@@ -254,23 +254,63 @@ type sharedProductKernelProbe struct {
 	lsm       func() (string, error)
 	ftrace    func() (string, error)
 	tainted   func() (string, error)
+	// traceTargets checks the kernel BTF for the functions the product's
+	// fentry/fexit programs attach to (kernelTraceTargets).
+	traceTargets func() error
 }
 
 var sharedProductKernelProbes = sharedProductKernelProbe{
-	arch:      func() string { return runtime.GOARCH },
-	btfDigest: kernelBTFDigest,
-	release:   kernelRelease,
-	buildID:   kernelBuildID,
-	lsm:       func() (string, error) { return readKernelLSM(kernelLSMRoots()) },
-	ftrace:    func() (string, error) { return readProcSys("/proc/sys/kernel/ftrace_enabled") },
-	tainted:   func() (string, error) { return readProcSys("/proc/sys/kernel/tainted") },
+	arch:         func() string { return runtime.GOARCH },
+	btfDigest:    kernelBTFDigest,
+	release:      kernelRelease,
+	buildID:      kernelBuildID,
+	lsm:          func() (string, error) { return readKernelLSM(kernelLSMRoots()) },
+	ftrace:       func() (string, error) { return readProcSys("/proc/sys/kernel/ftrace_enabled") },
+	tainted:      func() (string, error) { return readProcSys("/proc/sys/kernel/tainted") },
+	traceTargets: kernelTraceTargets,
+}
+
+// kernelTraceTargets requires the kernel BTF FUNC
+// bool proc_ns_file(const struct file *): the target of the K3 setns
+// stash's fexit (real_owner_ns_file). A kernel whose BTF lacks it (or
+// changed it) cannot load the product object; whether this kernel's setns
+// reaches it is proved at start (proveSharedSetnsStash).
+func kernelTraceTargets() error {
+	spec, err := btf.LoadKernelSpec()
+	if err != nil {
+		return fmt.Errorf("kernel BTF: %w", err)
+	}
+	return checkTraceTargets(spec)
+}
+
+func checkTraceTargets(spec *btf.Spec) error {
+	var fn *btf.Func
+	if err := spec.TypeByName("proc_ns_file", &fn); err != nil {
+		return fmt.Errorf("kernel BTF has no traceable proc_ns_file: %w", err)
+	}
+	proto, ok := fn.Type.(*btf.FuncProto)
+	if !ok || len(proto.Params) != 1 {
+		return fmt.Errorf("kernel BTF proc_ns_file does not have one parameter")
+	}
+	ptr, ok := btf.UnderlyingType(proto.Params[0].Type).(*btf.Pointer)
+	var st *btf.Struct
+	if ok {
+		st, ok = btf.UnderlyingType(ptr.Target).(*btf.Struct)
+	}
+	if !ok || st.Name != "file" {
+		return fmt.Errorf("kernel BTF proc_ns_file parameter is not a struct file pointer")
+	}
+	if ret, ok := btf.UnderlyingType(proto.Return).(*btf.Int); !ok || ret.Size != 1 || ret.Encoding != btf.Bool {
+		return fmt.Errorf("kernel BTF proc_ns_file does not return bool")
+	}
+	return nil
 }
 
 // sharedProductKernelCheck is the product kernel gate; tests replace it.
 var sharedProductKernelCheck = verifySharedProductKernel
 
-// verifySharedProductKernel is the product kernel gate (admitKernelIdentity,
-// the check exported as AdmitKernel): a product architecture (amd64 or
+// verifySharedProductKernel is the product kernel gate (admitExecKernel: the
+// checks exported as AdmitKernel, then the trace targets): a product architecture (amd64 or
 // arm64, sharedProductArches), a readable lowercase-hex vmlinux BTF sha256, a
 // non-empty release, a lowercase-hex GNU build-id, bpf LSM active, ftrace
 // enabled and no livepatch. Every kernel is admitted the same
@@ -278,7 +318,7 @@ var sharedProductKernelCheck = verifySharedProductKernel
 // kernel's identity. Every refusal wraps both the *KernelCheckError and
 // ErrSharedNativeUnavailable.
 func verifySharedProductKernel() (KernelIdentity, error) {
-	id, err := admitKernelIdentity(sharedProductKernelProbes)
+	id, err := admitExecKernel(sharedProductKernelProbes)
 	if err != nil {
 		return KernelIdentity{}, fmt.Errorf("shared product node refused: %w: %w", err, ErrSharedNativeUnavailable)
 	}
