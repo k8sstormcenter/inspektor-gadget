@@ -63,11 +63,12 @@ func sharedM4Start(t *testing.T) *sharedM4Env {
 	return sharedM4StartWith(t, nil)
 }
 
-// sharedM4StartWith is sharedM4Start with a node configuration hook (nil:
-// the defaults).
-func sharedM4StartWith(t *testing.T, configure func(*SharedNodeConfig)) *sharedM4Env {
+// sharedM4Fixture returns the object and the parent cgroup of the M4 tests. It
+// skips without them, and fails outside an isolated VM. A test that calls the
+// kernel before sharedM4Start calls it first.
+func sharedM4Fixture(t *testing.T) (object, root string) {
 	t.Helper()
-	object, root := os.Getenv("IG_SHARED_M4_OBJECT"), os.Getenv("IG_SHARED_M4_CGROUP_ROOT")
+	object, root = os.Getenv("IG_SHARED_M4_OBJECT"), os.Getenv("IG_SHARED_M4_CGROUP_ROOT")
 	if object == "" || root == "" {
 		t.Skip("set IG_SHARED_M4_OBJECT and IG_SHARED_M4_CGROUP_ROOT on an isolated exact-kernel VM")
 	}
@@ -77,6 +78,14 @@ func sharedM4StartWith(t *testing.T, configure func(*SharedNodeConfig)) *sharedM
 	if err := checkSharedInitNamespaces(); err != nil {
 		t.Fatalf("design 13.8: %v", err)
 	}
+	return object, root
+}
+
+// sharedM4StartWith is sharedM4Start with a node configuration hook (nil:
+// the defaults).
+func sharedM4StartWith(t *testing.T, configure func(*SharedNodeConfig)) *sharedM4Env {
+	t.Helper()
+	object, root := sharedM4Fixture(t)
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Fatal(err)
 	}

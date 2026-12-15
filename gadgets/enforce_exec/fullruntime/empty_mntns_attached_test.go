@@ -18,18 +18,27 @@ import (
 // emptyMntnsOps are the calls of testdata/empty_mntns.c, with the kernel's own
 // answer. newns: the call creates a mount namespace. A kernel before Linux 7.1
 // refuses the new flags with EINVAL before any hook: the barrier then sees
-// nothing.
+// nothing. From 7.1 on every call must succeed.
 func emptyMntnsOps(t *testing.T, helper string) (ops []struct {
 	name, answer string
 	newns        bool
 }) {
 	t.Helper()
+	release, err := kernelRelease()
+	if err != nil {
+		t.Fatal(err)
+	}
+	major, minor, ok := releaseVersion(release)
+	if !ok {
+		t.Fatalf("kernel release %q", release)
+	}
+	hasFlags := major > 7 || major == 7 && minor >= 1
 	for _, name := range []string{"unshare", "unshare-empty", "unshare-empty-uts", "clone3-empty", "clone-settid"} {
 		out, err := exec.CommandContext(t.Context(), helper, name).CombinedOutput()
 		answer := strings.TrimSpace(string(out))
 		known := strings.HasPrefix(answer, "errno=0 ")
-		if err != nil || !known && (!strings.Contains(name, "empty") || answer != "errno=22 mnt_changed=0") {
-			t.Fatalf("%s without a binding: %q %v", name, answer, err)
+		if err != nil || !known && (hasFlags || !strings.Contains(name, "empty") || answer != "errno=22 mnt_changed=0") {
+			t.Fatalf("%s without a binding on %s: %q %v", name, release, answer, err)
 		}
 		t.Logf("%s without a binding: %s", name, answer)
 		ops = append(ops, struct {
@@ -44,6 +53,7 @@ func emptyMntnsOps(t *testing.T, helper string) (ops []struct {
 // every call that creates a mount namespace is denied, with the flags of
 // Linux 7.1 too, and clone(CLONE_PARENT_SETTID) is not.
 func TestSharedNodeStrictEmptyMntnsAttached(t *testing.T) {
+	sharedM4Fixture(t) // emptyMntnsOps needs the VM
 	h := buildSharedHelper(t, "empty_mntns")
 	for _, op := range emptyMntnsOps(t, h) {
 		t.Run(op.name, func(t *testing.T) {
@@ -70,6 +80,7 @@ func TestSharedNodeStrictEmptyMntnsAttached(t *testing.T) {
 // is refused; one that does not leaves none and the switch commits. A tracked
 // task and an untracked exec entry.
 func TestSharedNodeClassChangeEmptyMntnsAttached(t *testing.T) {
+	sharedM4Fixture(t) // emptyMntnsOps needs the VM
 	h := buildSharedHelper(t, "empty_mntns")
 	for _, op := range emptyMntnsOps(t, h) {
 		for _, entry := range []string{"tracked", "untracked"} {
