@@ -500,7 +500,11 @@ func (k *sharedHonestKernel) encodeLocked(slot uint32) {
 	le.PutUint64(raw[16:], k.scope[slot])
 	le.PutUint64(raw[24:], g)
 	le.PutUint32(raw[52:], active)
-	le.PutUint32(raw[60:], sharedRouteActive)
+	if _, ok := k.active[slot]; ok {
+		le.PutUint32(raw[60:], sharedRouteActive)
+	} else if len(k.retiring[slot]) != 0 {
+		le.PutUint32(raw[60:], sharedRouteActive+1) // SE_ROUTE_WITHDRAWN; else recycled: FREE
+	}
 	le.PutUint32(raw[64:], k.holders[slot]+k.retiringHolders[slot])
 	rec := func(i uint32, generation uint64, holders, phase uint32) {
 		o := 112 + 32*int(i)
@@ -522,6 +526,26 @@ func (k *sharedHonestKernel) set(fn func(*sharedHonestKernel)) {
 	fn(k)
 	for slot := range k.generation {
 		k.encodeLocked(slot)
+	}
+}
+
+// TestSharedHonestKernelRecycledRoute: the fake's route is WITHDRAWN while a
+// recycle waits for its record's drop, and FREE once it is done.
+func TestSharedHonestKernelRecycledRoute(t *testing.T) {
+	f, k := newSharedEndedFixture(t)
+	k.set(func(k *sharedHonestKernel) { k.holdDrop = true })
+	if code, _ := f.cmd.recycle(t.Context(), 0); code != sharedProductRetry {
+		t.Fatalf("recycle with its drop refused: %d, want RETRY", code)
+	}
+	if route, err := f.cmd.route(0); err != nil || route.Phase != sharedRouteActive+1 {
+		t.Fatalf("route %+v %v, want WITHDRAWN", route, err)
+	}
+	k.set(func(k *sharedHonestKernel) { k.holdDrop = false })
+	if code, err := f.cmd.recycle(t.Context(), 0); err != nil || code != sharedProductOK {
+		t.Fatalf("recycle: %d %v", code, err)
+	}
+	if _, err := f.cmd.route(0); !errors.Is(err, ErrSharedRouteFree) {
+		t.Fatalf("route after the recycle: %v, want ErrSharedRouteFree", err)
 	}
 }
 
