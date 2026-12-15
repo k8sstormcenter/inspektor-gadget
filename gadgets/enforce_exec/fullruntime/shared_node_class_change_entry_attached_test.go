@@ -112,17 +112,22 @@ func startSharedOutside(t *testing.T, argv ...string) int {
 // it exits the route is eligible and the switch commits. On an object
 // without the untracked rule sticky is nonzero at the first census.
 func TestSharedNodeClassChangeEntryAttached(t *testing.T) {
-	pidfd := buildSharedHelper(t, "setns_pidfd")
+	seq := buildSharedHelper(t, "setns_seq")
 	const shell = `/bin/sh -c '/bin/sleep 600 & echo up; read x; kill $!; wait'`
 	for _, c := range []struct{ name, join string }{
 		// runc's nsexec: the nsfs file of the init's namespace.
 		{"nsfs", `nsenter --mount=/proc/$INIT/ns/mnt `},
-		// util-linux >= 2.40 nsenter --target: setns(pidfd, CLONE_NEWNS).
-		{"pidfd", pidfd + ` "$INIT" `},
+		// crun 1.31: every namespace with nstype 0, the mount one first;
+		// the user namespace is the caller's own (EINVAL, 22).
+		{"crun", seq + sharedCrunJoins + ` -- `},
 	} {
 		t.Run(c.name, func(t *testing.T) { sharedEntryAttached(t, c.join+shell) })
 	}
 }
+
+// sharedCrunJoins is what crun 1.31 runs for a crictl exec (setns_seq
+// operations), in its order.
+const sharedCrunJoins = ` 0:/proc/$INIT/ns/mnt 0:/proc/$INIT/ns/net 0:/proc/$INIT/ns/ipc 0:/proc/$INIT/ns/pid 0:/proc/$INIT/ns/uts 0:/proc/$INIT/ns/cgroup 0:/proc/$INIT/ns/time '0:/proc/self/ns/user!22'`
 
 func sharedEntryAttached(t *testing.T, script string) {
 	e := sharedClassChangeStart(t)
@@ -200,11 +205,18 @@ func sharedEntryAttached(t *testing.T, script string) {
 //     operations other than setns);
 //   - an exec entry's setns into the host mount namespace or another
 //     container's (not the route's: it could hand a foreign fd to a
-//     tracked task), and into a user namespace;
-//   - a tracked task's setns into its own mount namespace;
+//     tracked task), and into a user namespace, also with nstype 0;
+//   - a setns(pidfd, CLONE_NEWNS) into the container's own mount namespace:
+//     the target of a pidfd is not proven;
+//   - a compat setns into the host mount namespace with nstype 0, right
+//     after a 64-bit one into the container's own by the same task: the
+//     stash of the first must not serve the second;
+//   - a tracked task's setns into its own mount namespace, and with nstype
+//     0 into a network one;
 //   - a tracked task's unevaluated birth (a fork past the route's TASK
 //     quota: the target constructs no TASK).
 func TestSharedNodeClassChangeEntryStickyAttached(t *testing.T) {
+	seq := buildSharedHelper(t, "setns_seq")
 	var e *sharedM4Env
 	entry := func(script string) func(t *testing.T, cgroup string, init *sharedPipeInit) {
 		return func(t *testing.T, cgroup string, init *sharedPipeInit) {
@@ -239,7 +251,17 @@ func TestSharedNodeClassChangeEntryStickyAttached(t *testing.T) {
 			waitSharedNamespaceChange(t, other, "user")
 			entry(fmt.Sprintf(`nsenter --user=/proc/%d/ns/user /bin/true`, other))(t, cgroup, init)
 		}},
+		{"entry-setns0-host", entry(seq + ` 0:/proc/1/ns/mnt -- /bin/true`)},
+		{"entry-setns0-own-then-host", entry(seq + ` 0:/proc/$INIT/ns/mnt 0:/proc/1/ns/mnt -- /bin/true`)},
+		{"entry-setns0-userns", func(t *testing.T, cgroup string, init *sharedPipeInit) {
+			other := startSharedOutside(t, "unshare", "-U", "--map-root-user", "/bin/sleep", "600")
+			waitSharedNamespaceChange(t, other, "user")
+			entry(fmt.Sprintf(seq+` 0:/proc/%d/ns/user -- /bin/true`, other))(t, cgroup, init)
+		}},
+		{"entry-setns-pidfd", entry(seq + ` p0x20000:$INIT -- /bin/true`)},
+		{"entry-setns-compat", entry(seq + ` 0:/proc/$INIT/ns/mnt c0:/proc/1/ns/mnt -- /bin/true`)},
 		{"tracked-setns", tracked(`nsenter --mount=/proc/self/ns/mnt /bin/true`)},
+		{"tracked-setns0-net", tracked(seq + ` 0:/proc/self/ns/net -- /bin/true`)},
 		// bash: dash exits on a refused fork. 1024 sleeps exceed the TASK
 		// quota of every profile; the ones past it are unevaluated.
 		{"tracked-birth", tracked(`pids=; for i in $(seq 1024); do /bin/sleep 600 & pids="$pids $!"; done; kill $pids; wait; true`)},
@@ -282,7 +304,8 @@ func TestSharedNodeClassChangeEntryStickyAttached(t *testing.T) {
 
 // TestSharedNodeClassChangeEntrySetnsRaceAttached: the fd-table race of an
 // untracked setns (testdata/setns_race.c). An exec entry calls
-// setns(5, CLONE_NEWNS) with the host mount namespace at fd 5 while a
+// setns(5, CLONE_NEWNS), then setns(5, 0) in a second run, with the host
+// mount namespace at fd 5 while a
 // sibling sharing its fd table swaps fd 5 to the container's namespace and
 // unshares the table. Every round that joined the host namespace must
 // leave sticky history: two bumps, one per capability check of
@@ -304,13 +327,13 @@ func TestSharedNodeClassChangeEntrySetnsRaceAttached(t *testing.T) {
 		t.Fatalf("publish Audit (adoption): %v", err)
 	}
 	sharedM4RequireAdopted(t, e.gc, s.Inspect().RouteSlot)
-	run := func(n string) (uint64, string) {
+	run := func(n, nstype string) (uint64, string) {
 		t.Helper()
 		before, err := s.ClassChangeEligibility(e.ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		cmd, _, out := startSharedEntry(t, cgroup, init, `echo $$ > "$CG/cgroup.procs" && exec `+helper+` /proc/1/ns/mnt /proc/$INIT/ns/mnt `+n, true)
+		cmd, _, out := startSharedEntry(t, cgroup, init, `echo $$ > "$CG/cgroup.procs" && exec `+helper+` /proc/1/ns/mnt /proc/$INIT/ns/mnt `+n+` `+nstype, true)
 		if err := cmd.Wait(); err != nil {
 			t.Fatalf("setns_race %s: %v (output %q)", n, err, out())
 		}
@@ -320,19 +343,38 @@ func TestSharedNodeClassChangeEntrySetnsRaceAttached(t *testing.T) {
 		}
 		return after.Census.Sticky - before.Census.Sticky, strings.TrimSpace(out())
 	}
-	base, out := run("0")
-	if out != "rounds=0 host=0" {
-		t.Fatalf("0 rounds: %q", out)
+	for _, nstype := range []string{"0x20000", "0"} {
+		base, out := run("0", nstype)
+		if out != "rounds=0 host=0" {
+			t.Fatalf("0 rounds: %q", out)
+		}
+		delta, out := run(rounds, nstype)
+		var n, host uint64
+		if _, err := fmt.Sscanf(out, "rounds=%d host=%d", &n, &host); err != nil || host == 0 {
+			t.Fatalf("setns_race output %q (no round joined the host namespace): %v", out, err)
+		}
+		judged := (delta - base) / 2
+		t.Logf("SETNS RACE nstype %s %s: sticky delta %d (exec baseline %d), host-namespace rounds judged sticky %d, missed %d", nstype, out, delta, base, judged, int64(host)-int64(judged))
+		if delta-base != 2*host {
+			t.Fatalf("%d of %d rounds that joined the host namespace left no sticky history (sticky delta %d, baseline %d)", int64(host)-int64(judged), host, delta, base)
+		}
 	}
-	delta, out := run(rounds)
-	var n, host uint64
-	if _, err := fmt.Sscanf(out, "rounds=%d host=%d", &n, &host); err != nil || host == 0 {
-		t.Fatalf("setns_race output %q (no round joined the host namespace): %v", out, err)
+}
+
+// TestSharedNodeStrictSetnsTypeZeroAttached: the setns target changes K3
+// only. Under Strict a setns with nstype 0 is denied (EPERM, 1) whatever
+// its namespace, and one that names the network type is allowed, as before.
+func TestSharedNodeStrictSetnsTypeZeroAttached(t *testing.T) {
+	seq := buildSharedHelper(t, "setns_seq")
+	e := sharedM4Start(t)
+	init := startSharedPipeInit(t, e.cgroup("strict-setns"), "ig15-g019-m4-strict-setns-init")
+	s := e.bind(init)
+	if _, err := s.Publish(e.ctx, SharedBindingPolicy{Source: sharedM4Policy("strict-setns", "1", fullpolicy.Enforce, fullpolicy.Deny), Container: "strict-setns"}); err != nil {
+		t.Fatalf("publish Strict: %v", err)
 	}
-	judged := (delta - base) / 2
-	t.Logf("SETNS RACE %s: sticky delta %d (exec baseline %d), host-namespace rounds judged sticky %d, missed %d", out, delta, base, judged, int64(host)-int64(judged))
-	if delta-base != 2*host {
-		t.Fatalf("%d of %d rounds that joined the host namespace left no sticky history (sticky delta %d, baseline %d)", int64(host)-int64(judged), host, delta, base)
+	line := seq + ` '0:/proc/self/ns/net!1' '0:/proc/self/ns/mnt!1' '0x20000:/proc/self/ns/mnt!1' 0x40000000:/proc/self/ns/net -- /bin/true`
+	if out, code, err := init.run(e.ctx, line); err != nil || code != 0 {
+		t.Fatalf("setns under Strict: %q %d %v", out, code, err)
 	}
 }
 
@@ -357,8 +399,8 @@ func waitSharedNamespaceChange(t *testing.T, pid int, ns string) {
 // TestSharedNodeCanaryCommandAttached: a node whose attach canary is
 // /bin/true (SharedNodeConfig.CanaryCommand) starts. /bin/true never joins
 // a mount namespace, so the canary must not wait for the setns target
-// stash; the barrier's start check proves that both stash programs ran
-// (proveSharedMntnsStash). sharedM4StartWith fails the test when StartNode
+// stash; the barrier's start check proves that the stash program ran
+// (proveSharedSetnsStash). sharedM4StartWith fails the test when StartNode
 // refuses.
 func TestSharedNodeCanaryCommandAttached(t *testing.T) {
 	_ = sharedM4StartWith(t, func(c *SharedNodeConfig) { c.CanaryCommand = []string{"/bin/true"} })

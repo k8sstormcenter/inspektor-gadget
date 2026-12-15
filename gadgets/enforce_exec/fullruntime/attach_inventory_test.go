@@ -166,8 +166,7 @@ var (
 		"em_mmap_file":     "bpf_lsm_mmap_file",
 		"em_file_mprotect": "bpf_lsm_file_mprotect",
 		// The root barrier's setns target stash (product objects).
-		"real_owner_mntns_enter": "mntns_install",
-		"real_owner_mntns_exit":  "mntns_install",
+		"real_owner_ns_file": "proc_ns_file",
 	}
 	candidateAttachPerHook = map[string]int{
 		"bpf_lsm_task_free": 2, "bpf_lsm_task_alloc": 1,
@@ -176,7 +175,7 @@ var (
 		"bpf_lsm_path_chroot":          1, "bpf_lsm_sb_pivotroot": 1, "bpf_lsm_userns_create": 1,
 		"bpf_lsm_capable": 1, "bpf_lsm_sb_mount": 1, "bpf_lsm_move_mount": 1,
 		"bpf_lsm_sb_umount": 1, "bpf_lsm_mmap_file": 1, "bpf_lsm_file_mprotect": 1,
-		"mntns_install": 2,
+		"proc_ns_file": 1,
 	}
 )
 

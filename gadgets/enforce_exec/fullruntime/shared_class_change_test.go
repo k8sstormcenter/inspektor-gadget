@@ -762,7 +762,7 @@ func TestSharedClassChangeMissesDegraded(t *testing.T) {
 		want        string
 	}{
 		"none":            {true, 0, nil, ""},
-		"missed":          {true, 3, nil, "skipped a K3 tracing program 3 times"},
+		"missed":          {true, 3, nil, "skipped the K3 setns stash program 3 times"},
 		"unreadable":      {true, 0, errors.New("EPERM"), "EPERM"},
 		"no class change": {false, 3, nil, ""},
 	} {

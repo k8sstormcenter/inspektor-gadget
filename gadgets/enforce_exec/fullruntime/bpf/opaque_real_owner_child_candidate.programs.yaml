@@ -23,9 +23,8 @@
 #   programs of the executable-mapping gate (product objects;
 #   ../../full/shared_exec_map.h): em_mmap_file (mmap_file) and
 #   em_file_mprotect (file_mprotect). They are attached too. And the K3
-#   setns target stash (product objects): real_owner_mntns_enter
-#   (fentry/mntns_install) and real_owner_mntns_exit (fexit/mntns_install),
-#   attached before the barrier (nativeattach.Rank).
+#   setns target stash (product objects): real_owner_ns_file
+#   (fexit/proc_ns_file), attached before the barrier (nativeattach.Rank).
 # A new trampoline program fails that test until it is either listed here or
 # deliberately added to the pinned attach set.
 #

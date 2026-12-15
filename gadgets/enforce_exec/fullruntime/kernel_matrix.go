@@ -271,12 +271,10 @@ var sharedProductKernelProbes = sharedProductKernelProbe{
 }
 
 // kernelTraceTargets requires the kernel BTF FUNC
-// mntns_install(struct nsset *, struct ns_common *) returning int: the
-// target of the K3 setns stash's fentry and fexit (real_owner_mntns_enter,
-// real_owner_mntns_exit). It is the install operation of
-// mntns_operations, so it is address-taken and keeps its symbol on every
-// kernel; a kernel whose BTF lacks it (or changed it) cannot load the
-// product object.
+// bool proc_ns_file(const struct file *): the target of the K3 setns
+// stash's fexit (real_owner_ns_file). A kernel whose BTF lacks it (or
+// changed it) cannot load the product object; whether this kernel's setns
+// reaches it is proved at start (proveSharedSetnsStash).
 func kernelTraceTargets() error {
 	spec, err := btf.LoadKernelSpec()
 	if err != nil {
@@ -287,25 +285,23 @@ func kernelTraceTargets() error {
 
 func checkTraceTargets(spec *btf.Spec) error {
 	var fn *btf.Func
-	if err := spec.TypeByName("mntns_install", &fn); err != nil {
-		return fmt.Errorf("kernel BTF has no traceable mntns_install: %w", err)
+	if err := spec.TypeByName("proc_ns_file", &fn); err != nil {
+		return fmt.Errorf("kernel BTF has no traceable proc_ns_file: %w", err)
 	}
 	proto, ok := fn.Type.(*btf.FuncProto)
-	if !ok || len(proto.Params) != 2 {
-		return fmt.Errorf("kernel BTF mntns_install is not mntns_install(nsset, ns)")
+	if !ok || len(proto.Params) != 1 {
+		return fmt.Errorf("kernel BTF proc_ns_file does not have one parameter")
 	}
-	for i, want := range []string{"nsset", "ns_common"} {
-		ptr, ok := btf.UnderlyingType(proto.Params[i].Type).(*btf.Pointer)
-		var st *btf.Struct
-		if ok {
-			st, ok = btf.UnderlyingType(ptr.Target).(*btf.Struct)
-		}
-		if !ok || st.Name != want {
-			return fmt.Errorf("kernel BTF mntns_install parameter %d is not a struct %s pointer", i, want)
-		}
+	ptr, ok := btf.UnderlyingType(proto.Params[0].Type).(*btf.Pointer)
+	var st *btf.Struct
+	if ok {
+		st, ok = btf.UnderlyingType(ptr.Target).(*btf.Struct)
 	}
-	if ret, ok := btf.UnderlyingType(proto.Return).(*btf.Int); !ok || ret.Size != 4 {
-		return fmt.Errorf("kernel BTF mntns_install does not return int")
+	if !ok || st.Name != "file" {
+		return fmt.Errorf("kernel BTF proc_ns_file parameter is not a struct file pointer")
+	}
+	if ret, ok := btf.UnderlyingType(proto.Return).(*btf.Int); !ok || ret.Size != 1 || ret.Encoding != btf.Bool {
+		return fmt.Errorf("kernel BTF proc_ns_file does not return bool")
 	}
 	return nil
 }

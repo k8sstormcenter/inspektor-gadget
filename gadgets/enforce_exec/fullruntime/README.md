@@ -33,8 +33,8 @@ node runs (see [Shared engine: supported kernels](#shared-engine-supported-kerne
   not start at all (no Strict and no Audit bindings), rather than starting
   NotReady. `NodeEnforcer.Degraded` reports the Degraded inputs
   (fail-closed Degraded window, image ledger, refused adoption, revision
-  reports, verdict loss, overlay layout, recursion misses of the K3 tracing
-  programs); they never fail `Ready`. A binding is
+  reports, verdict loss, overlay layout, recursion misses of the K3 setns
+  target stash); they never fail `Ready`. A binding is
   protected only if node `Ready` is nil and
   `SharedBindingStatus.Protected(committedGeneration)` is nil: not removed, no
   `Fault`, `Attached`, `RoutePublished` and not `WithdrawPending`, the
@@ -224,10 +224,9 @@ livepatch (`TAINT_LIVEPATCH` clear), and a readable identity (a
 lowercase-hex vmlinux BTF sha256, a non-empty release, a lowercase-hex GNU
 build-id). On arm64 the release must also be 6.0 or newer (check
 `min-release`): arm64 BPF trampolines, which BPF LSM needs, start at 6.0.
-The kernel BTF must have `int mntns_install(struct nsset *, struct
-ns_common *)`, the target of the K3 setns stash's fentry and fexit
-(check `trace-target`; exec product only, `AdmitKernel` does not
-run it). Anything else is refused. No kernel build list takes part in the
+The kernel BTF must have `bool proc_ns_file(const struct file *)`, the
+target of the K3 setns stash's fexit (check `trace-target`; exec product
+only, `AdmitKernel` does not run it). Anything else is refused. No kernel build list takes part in the
 admission: the node reads the identity of every kernel (the BTF sha256 of
 `/sys/kernel/btf/vmlinux`, the GNU build-id from `/sys/kernel/notes` and the
 release from `uname -r`), refuses one it cannot read, and reports it (status
@@ -682,8 +681,8 @@ with type 0), `mount`, `move_mount`, `umount` and the new mount API.
   per exact cgroup, like the exec verdict
   ([Scope, runtime helpers and operator consent](#scope-runtime-helpers-and-operator-consent)).
 - **Programs.** Seven `rb_*` programs are in the pinned attach set
-  (`sharedCandidateAttachSet`, 17 trampoline links in all, with the
-  `mntns_install` fentry and fexit of the K3 setns target). The barrier's
+  (`sharedCandidateAttachSet`, 16 trampoline links in all, with the
+  `proc_ns_file` fexit of the K3 setns target). The barrier's
   `task_alloc` body runs inline in `opaque_real_owner_child_source_candidate`,
   right after the previous verdict check and before the birth claim: a
   denied clone takes no birth claim, TASK or WORK (only the D1 witness mark,
@@ -696,16 +695,17 @@ with type 0), `mount`, `move_mount`, `umount` and the new mount API.
   (`ErrSharedNodeNotReady`): the node does not start. The attach canary does
   not wait for the seven `rb_*` programs (their hooks do not fire during a
   fork, exec and exit); the self-test proves each of them ran. Nor does it
-  wait for the `mntns_install` fentry and fexit (so a `CanaryCommand` such
+  wait for the `proc_ns_file` fexit (so a `CanaryCommand` such
   as `/bin/true` still starts the node): after the self-test the start
   check makes one setns into the agent's own mount namespace on a thread
   that exits after it, which the kernel refuses inside `mntns_install`
-  (the thread shares its fs), and requires both programs' run counts to
-  grow (`proveSharedMntnsStash`). The product kernel gate refuses a kernel
-  whose BTF has no `int mntns_install(struct nsset *, struct ns_common *)`
-  (`KernelCheckTraceTarget`): the product object cannot load there, and the
-  gate says why before any load. It is the install operation of
-  `mntns_operations` (address-taken), present on AL2023 6.1, 6.12 and 6.18
+  (the thread shares its fs), and requires the program's run count to
+  grow (`proveSharedSetnsStash`): this kernel's setns reaches
+  `proc_ns_file` (a kernel built with LTO could inline it). The product
+  kernel gate refuses a kernel whose BTF has no
+  `bool proc_ns_file(const struct file *)` (`KernelCheckTraceTarget`): the
+  product object cannot load there, and the gate says why before any load.
+  It is a function of `fs/nsfs.c`, present on AL2023 6.1, 6.12 and 6.18
   for x86_64 and aarch64. After start,
   each `rb_*` link is an attach receipt, checked on every `Ready`, and the
   ftrace and livepatch re-read at every `Ready` covers the barrier too.
@@ -1373,53 +1373,61 @@ User-approved G025 capacity thresholds:
       or file it could not reach before, so nothing it hands on (an fd
       passed to a tracked task) outlives it. The container's namespace is
       the first publication's `init_mntns` (which the adoption verifies),
-      stamped in the K3 cell (`mntns`). The setns target is the namespace
-      `mntns_install` receives, so the one setns installs, whether named by
-      an nsfs fd (runc) or a pidfd (`nsenter --target` from util-linux
-      2.40): its fentry (`real_owner_mntns_enter`) stashes the inum in the
-      task's own storage with a budget of its 2 `CAP_SYS_ADMIN` checks, and
-      its fexit (`real_owner_mntns_exit`) clears it
-      (`real_owner_setns_target` reads it; the logic is
-      `se_k3_mntns_enter`, `se_k3_mntns_exit` and `se_k3_mntns_target` in
-      `full/shared_k3.h`). The fd table is never read: another task sharing
-      it can change the fd after setns took its file. A stash serves only
-      the call that wrote it:
-      - `nativeattach.Rank` attaches the fexit before the fentry and both
-        before the barrier, and detaches in reverse; a call runs the
-        trampoline image it entered with, so every setns the barrier judges
-        went through the fentry and the fexit of the image it entered with;
+      stamped in the K3 cell (`mntns`). The kind and inum of
+      the namespace a setns joins come from the file setns holds:
+      `proc_ns_file(file)` tells setns whether that file is a namespace
+      file, and its fexit (`real_owner_ns_file`) notes the file's namespace
+      (`ns_common` kind and inum) in the task's own storage, or nothing for
+      any other file. `real_owner_setns_target` reads it for the barrier
+      (`se_k3_ns_note` and `se_k3_ns_target` in `full/shared_k3.h`). The fd
+      table is never read: another task sharing it can change the fd after
+      setns took its file. Live history (`se_k3_setns_own_locked`) is:
+      - the container's own mount namespace, with nstype `CLONE_NEWNS`
+        (runc) or 0 (crun);
+      - with nstype 0, a network, IPC, UTS, PID, cgroup or time namespace.
+        A setns that names one of these types is never judged, under Audit
+        or Strict; with nstype 0 the barrier denies it under Strict and
+        here it moves the sequence.
+      A check reads only what its own setns noted:
+      - setns calls `proc_ns_file` before anything that checks a capability,
+        and again right before it runs the install operation that does. The
+        fexit notes every call, whatever the syscall, so nothing needs to
+        clear the note when setns returns: the next setns overwrites it
+        first. A compat (32-bit) setns overwrites it too, and its own
+        `CAP_SYS_ADMIN` checks never read it: the barrier judges every
+        `CAP_SYS_ADMIN` check of a compat syscall as
+        `ROOT_BARRIER_COMPAT`, sticky;
+      - `nativeattach.Rank` attaches the fexit before the barrier and
+        detaches it after;
       - the trampoline still skips a TRACING program, with no fault, when
         it re-enters on the same CPU (a task preempted inside it, under
         `preempt=full` or `voluntary`; AL2023 6.12 and 6.18 build
         `CONFIG_PREEMPT_DYNAMIC` with `PREEMPT_NONE` as the default, so only
-        a `preempt=` boot option makes this possible there). A skipped fexit
-        can leave a stash, and a skipped fentry can let a later setns read
-        it. The kernel counts each skip in the program's
-        `recursion_misses`. The census reads both programs' counts after
-        its reply (`sharedMntnsRecursionMisses`, from the attach receipts) and any
+        a `preempt=` boot option makes this possible there). A setns whose
+        two runs were both skipped reads the note of an earlier one. The
+        kernel counts each skip in the program's `recursion_misses`. The
+        census reads the count after its reply (`sharedSetnsStashMisses`,
+        from the attach receipt) and any
         miss, or a count it cannot read, is `ErrSharedClassChangeUnstamped`
-        (history unknown, switch refused). The counts only grow, so this
+        (history unknown, switch refused). The count only grows, so this
         lasts until the node restarts. A skip precedes the capable check it
         misleads, so a census that reads 0 after its reply saw no misread
         up to that reply. A misread after the reply is caught by the commit
-        token: a misread setns is judged as an untracked setns into the
-        route's own mount namespace, which moves the taint sequence under
+        token: a misread setns is judged as live history, which moves the
+        taint sequence under
         the route lock (`se_k3_untracked_locked`, one step per judged
         capable check), and the Audit → Strict commit compares the full
         sequence with the census's token under the same lock, in the
         critical section that commits (`se_k3_tainted_locked`). So no
         window is left (`TestSharedNodeClassChangeEntryTokenAttached`);
       - a storage helper can still fail (the task-storage busy lock). Every
-        failure of either program bumps `real_owner_mntns_faults`, and a
-        stash is read only under the fault count it was written under, so
-        a stash that a failed fexit left behind, or that a failed fentry
-        did not overwrite, is never read (a failure anywhere makes the
-        stashes of calls in flight read 0: sticky, never a wrong target);
-      - only a setns with nstype `CLONE_NEWNS` reads it (the nstype that
-        runs `mntns_install` and no other install).
-      A setns into any other namespace (the host's, another container's),
-      into a user namespace, nstype 0, a pidfd naming other namespaces, or
-      any check past the budget stays sticky. The switch
+        failure bumps `real_owner_ns_faults`, and a note is read only under
+        the fault count it was written under, so one that a failed write
+        left behind is never read (a failure anywhere makes the notes of
+        calls in flight read 0: sticky, never a wrong target).
+      A setns into any other mount namespace (the host's, another
+      container's), into a user namespace, through a pidfd, or of a kind
+      that is not known stays sticky. The switch
       is refused while such a task lives and allowed after the last one
       exits. Every other root barrier operation (mount, unshare, a
       namespace clone, chroot, pivot_root, a new user namespace) and every
@@ -1435,13 +1443,17 @@ User-approved G025 capacity thresholds:
         in one, this is new: while its root barrier setns was sticky
         history, the switch was refused
         (`TestSharedNodeClassChangeCgroupLeaveLimitAttached`);
-      - only runtimes that join the mount namespace by a setns of exactly
-        `CLONE_NEWNS` (runc) keep sticky 0 on an exec. crun joins through
-        one setns that names every namespace, then, if that fails, through
-        setns calls with nstype 0: both are sticky, so an exec by crun into
-        an Audit container refuses Audit → Strict until it restarts;
-      - a recursion miss of `real_owner_mntns_enter` or
-        `real_owner_mntns_exit` refuses Audit → Strict for every
+      - a container with its own user namespace (a Kubernetes pod with
+        `hostUsers: false`): an exec joins that user namespace first or
+        last, which is sticky, with runc and with crun. Audit → Strict is
+        refused until the container restarts;
+      - a runtime or a tool that joins the mount namespace through a pidfd
+        (`nsenter --target` from util-linux 2.40, crun when no namespace of
+        the container's config has a path) is sticky: the target of a pidfd
+        is not proven. When the container shares the host's user namespace,
+        crun's pidfd call fails before any capability check and crun falls
+        back to nstype 0, which is live history;
+      - a recursion miss of `real_owner_ns_file` refuses Audit → Strict for every
         container of the node until the agent restarts. With `preempt=full`
         or `voluntary` a workload can cause it (a loop of setns into its own
         mount namespace). Enforcement is not affected; the node reports it
@@ -1466,7 +1478,7 @@ User-approved G025 capacity thresholds:
       | `fork: source refusal` | birth admission fault, terminal fault, ENTRY, failed prepare, failed birth receipt or park | birth |
       | `fork: missing target` | the source's tail call missed | birth |
       | `fork: target failure` | the target constructed no TASK | birth |
-      | `root barrier` | chroot, pivot_root, user namespace, namespace clone, unshare or setns, mount operations | sticky where the class is read (`real_owner_root_barrier_coverage`), the sequence for a setns by an untracked task into the route's own mount namespace (`se_k3_setns_own_locked`); a Strict route is covered and denies |
+      | `root barrier` | chroot, pivot_root, user namespace, namespace clone, unshare or setns, mount operations | sticky where the class is read (`real_owner_root_barrier_coverage`), the sequence for a setns by an untracked task into the route's own mount namespace, or with nstype 0 into one that is neither a mount nor a user namespace (`se_k3_setns_own_locked`); a Strict route is covered and denies |
       | `mapping gate` | an executable mapping the gate denies | `em_k3_would_deny`: re-check, sticky; a Strict re-check denies (`se_k3_refuse_class`); a final pass never judges again (the Audit class decides), and both hook exits clamp a positive value to 0, because AL2023 6.12's verifier refuses an LSM exit of 1 that 6.18 proves unreachable |
 
       A terminal that fails before its commit keeps its receipt: the retry
@@ -2092,8 +2104,8 @@ link).
   validator (and only those; ordinary gadgets are unchanged) is attached by
   `pkg/operators/ebpf/nativeattach`: in a fixed order (`nativeattach.Rank`:
   task_free first (the release and the exec capsule's death retire), then the
-  `sched_process_exit` tp_btf, task_alloc, the `mntns_install` fexit then
-  fentry (the K3 setns target, before the root barrier), movement/cgroup/other hooks, then
+  `sched_process_exit` tp_btf, task_alloc, the `proc_ns_file`
+  fexit (the K3 setns target, before the root barrier), movement/cgroup/other hooks, then
   decision hooks: bprm_execve fexit, fentry, creds_for_exec,
   bprm_check_security), all-or-nothing. Stop closes the links in exact
   reverse, so every "attached before" also holds as "detached after": the

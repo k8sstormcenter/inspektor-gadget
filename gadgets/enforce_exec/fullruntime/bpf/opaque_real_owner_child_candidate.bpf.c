@@ -2806,91 +2806,112 @@ static __attribute__((noinline)) int d1_task_in_strict_cgroup(void)
  *
  * Denials are counted (root_barrier_counters), not reported as verdict
  * events. noinline: off the caller's frame. setns: the operation is a
- * setns (K3: an untracked task's setns into the route's own mount namespace
- * moves the taint sequence, not sticky, se_k3_untracked_locked). */
+ * setns (K3: an untracked task's setns can move the taint sequence instead
+ * of sticky, se_k3_setns_own_locked). */
 #ifdef ENFORCE_EXEC_POOL_OPAQUE_PRODUCT_PUBLISHER_CANDIDATE
-/* K3: the mount namespace a setns installs, for se_k3_setns_own_locked.
- * mntns_install(nsset, ns) is the mount namespace's install operation: it
- * receives the namespace setns installs, whether setns named it by an nsfs
- * fd or by a pidfd, and runs the capability checks the barrier judges
- * (ns_capable CAP_SYS_ADMIN, twice) inside itself. Its fentry stashes the
- * namespace's inum in the task's own storage with a budget of those 2
- * checks; its fexit clears the stash. The fd table is never read: another
- * task sharing it can change the fd after setns took its file.
+/* K3: the namespace a setns installs, for se_k3_setns_own_locked.
+ * proc_ns_file(file) tells setns whether its file is a namespace file
+ * (nsfs). Its fexit notes, in the task's own storage, the kind and the inum
+ * of that file's namespace, or 0 for any other file (a pidfd). The fd table
+ * is never read: another task sharing it can change the fd after setns took
+ * its file; setns passes proc_ns_file the file it holds.
  *
- * The stash serves only the call that wrote it:
- *   - every setns the barrier judges goes through the fentry and the
- *     fexit of the trampoline image it entered with: the fexit is attached
- *     before the fentry, both before rb_capable, and detached in reverse
- *     (nativeattach.Rank). The trampoline can still skip either program
- *     on a same-CPU recursion (no fault here): userspace refuses every
- *     census once their recursion_misses are nonzero
- *     (sharedMntnsRecursionMisses);
- *   - a storage helper can still fail (the task-storage busy lock). Every
- *     failure of either program bumps real_owner_mntns_faults, and a stash
- *     is read only under the fault count it was written under: one that a
- *     failed fexit left behind, or that a failed fentry did not overwrite,
- *     is never read again;
- *   - the reader serves only setns(..., CLONE_NEWNS), the nstype that runs
- *     mntns_install and no other install (ROOT_BARRIER_COVERED), within
- *     the budget of its 2 CAP_SYS_ADMIN checks.
- * Task storage is the current task's own: no other task reads or writes
- * it. Anything else (a user namespace's install, a pidfd naming other
- * namespaces, nstype 0, a third check, a missing stash) reads 0: sticky. */
+ * A setns check the barrier judges always reads what this same setns noted
+ * (SYSCALL_DEFINE2(setns), Linux 6.1, 6.12 and 6.18):
+ *   - setns calls proc_ns_file on its file before anything that checks a
+ *     capability (only a bad fd returns earlier), so from then on the stash
+ *     is this call's. It calls it again in the condition that selects
+ *     validate_ns or validate_nsset, whose install operations make the
+ *     judged checks, with no statement in between. Every error path in
+ *     between (a type mismatch, check_setns_flags, prepare_nsset) returns
+ *     with no install;
+ *   - file and its namespace are the ones installed: setns holds the file,
+ *     and the namespace of an nsfs inode (i_private) never changes;
+ *   - nothing clears the stash when setns returns. It is read only by a
+ *     check of a later setns, which noted its own file first. The fexit
+ *     runs on every call, whatever the syscall or its ABI: a compat setns
+ *     (its CAP_SYS_ADMIN checks are ROOT_BARRIER_COMPAT, sticky, and never
+ *     read the stash) overwrites it too;
+ *   - the trampoline can still skip the program on a same-CPU recursion (no
+ *     fault here), which can leave the stash of an earlier setns if it
+ *     skips both calls: userspace refuses every census once its
+ *     recursion_misses are nonzero, read after the census reply
+ *     (sharedSetnsStashMisses), and a misread after that reply moves the
+ *     taint sequence, which the commit's token catches;
+ *   - a storage helper can still fail (the task-storage busy lock): that
+ *     bumps real_owner_ns_faults, and a stash is read only under the fault
+ *     count it was written under.
+ * The program is attached before rb_capable and detached after it
+ * (nativeattach.Rank): a setns that ran proc_ns_file before the attach has
+ * no stash: sticky. Task storage is the current task's own: no other task
+ * reads or writes it. */
 struct {
 	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, int);
-	__type(value, struct se_k3_mntns_stash);
-} real_owner_mntns_stashes SEC(".maps");
+	__type(value, struct se_k3_ns_stash);
+} real_owner_ns_stashes SEC(".maps");
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
 	__type(key, __u32);
 	__type(value, __u64);
-} real_owner_mntns_faults SEC(".maps");
-static __always_inline __u64 *real_owner_mntns_fault_count(void)
+} real_owner_ns_faults SEC(".maps");
+static __always_inline __u64 *real_owner_ns_fault_count(void)
 {
 	__u32 zero = 0;
-	return bpf_map_lookup_elem(&real_owner_mntns_faults, &zero);
+	return bpf_map_lookup_elem(&real_owner_ns_faults, &zero);
 }
-SEC("fentry/mntns_install")
-int BPF_PROG(real_owner_mntns_enter, struct nsset *nsset, struct ns_common *ns)
+/* Linux 6.18 moved the kind from ns->ops->type to ns->ns_type. */
+struct ns_common___se_type {
+	__u32 ns_type;
+} __attribute__((preserve_access_index));
+struct proc_ns_operations___se_type {
+	int type;
+} __attribute__((preserve_access_index));
+static __always_inline __u32 real_owner_ns_kind(struct ns_common *ns)
 {
-	__u64 *faults = real_owner_mntns_fault_count();
-	struct se_k3_mntns_stash *v = bpf_task_storage_get(
-		&real_owner_mntns_stashes, bpf_get_current_task_btf(), 0,
+	struct ns_common___se_type *typed = (void *)ns;
+	if (bpf_core_field_exists(typed->ns_type))
+		return BPF_CORE_READ(typed, ns_type);
+	struct proc_ns_operations___se_type *ops =
+		(void *)BPF_CORE_READ(ns, ops);
+	return BPF_CORE_READ(ops, type);
+}
+SEC("fexit/proc_ns_file")
+int BPF_PROG(real_owner_ns_file, const struct file *file, int ret)
+{
+	__u64 *faults = real_owner_ns_fault_count();
+	struct se_k3_ns_stash *v = bpf_task_storage_get(
+		&real_owner_ns_stashes, bpf_get_current_task_btf(), 0,
 		BPF_LOCAL_STORAGE_GET_F_CREATE);
+	__u32 kind = 0, inum = 0;
+	/* A bool return: only its low byte is defined. i_private is a
+	 * namespace only for a namespace file. */
+	if (ret & 0xff) {
+		struct ns_common *ns = BPF_CORE_READ(file, f_inode, i_private);
+		kind = real_owner_ns_kind(ns);
+		inum = BPF_CORE_READ(ns, inum);
+	}
 	if (faults)
-		se_k3_mntns_enter(v, faults, BPF_CORE_READ(ns, inum));
+		se_k3_ns_note(v, faults, kind, inum);
 	return 0;
 }
-SEC("fexit/mntns_install")
-int BPF_PROG(real_owner_mntns_exit, struct nsset *nsset, struct ns_common *ns,
-	     int ret)
+/* The kind and inum this setns noted, or 0. noinline: only a setns pays
+ * for it. */
+static __attribute__((noinline)) __u64 real_owner_setns_target(void)
 {
-	__u64 *faults = real_owner_mntns_fault_count();
-	struct se_k3_mntns_stash *v = bpf_task_storage_get(
-		&real_owner_mntns_stashes, bpf_get_current_task_btf(), 0, 0);
-	if (faults)
-		se_k3_mntns_exit(v, faults);
-	return 0;
-}
-/* The stashed target of this mntns_install call, one capability check's
- * worth, or 0. noinline: only a setns pays for it. */
-static __attribute__((noinline)) __u32 real_owner_setns_target(void)
-{
-	__u64 *faults = real_owner_mntns_fault_count();
-	struct se_k3_mntns_stash *v = bpf_task_storage_get(
-		&real_owner_mntns_stashes, bpf_get_current_task_btf(), 0, 0);
-	return faults ? se_k3_mntns_target(v, faults) : 0;
+	__u64 *faults = real_owner_ns_fault_count();
+	struct se_k3_ns_stash *v = bpf_task_storage_get(
+		&real_owner_ns_stashes, bpf_get_current_task_btf(), 0, 0);
+	return faults ? se_k3_ns_target(v, faults) : 0;
 }
 #define REAL_OWNER_SETNS_TARGET() real_owner_setns_target()
 #else
 #define REAL_OWNER_SETNS_TARGET() 0
 #endif
 /* setns: 0 for another operation, 1 for a setns, 2 for a setns with
- * nstype CLONE_NEWNS (the only one that reads the target). */
+ * nstype 0 or CLONE_NEWNS (the only ones that read the target). */
 static __attribute__((noinline)) int real_owner_root_barrier_coverage(int setns)
 {
 	__u64 cgroup = bpf_get_current_cgroup_id();
@@ -2913,7 +2934,7 @@ static __attribute__((noinline)) int real_owner_root_barrier_coverage(int setns)
 	struct se_k3_route *k3 = real_owner_k3_lookup(slot);
 	__u64 key = (__u64)bpf_get_current_task_btf();
 	int untracked = setns && !bpf_map_lookup_elem(&se_opaque_keys, &key);
-	__u32 target = untracked && setns == 2 ? REAL_OWNER_SETNS_TARGET() : 0;
+	__u64 target = untracked && setns == 2 ? REAL_OWNER_SETNS_TARGET() : 0;
 	int coverage = 0;
 	bpf_spin_lock(&a->lock);
 	if ((__u32)loc != a->payload_slot ||
@@ -2929,10 +2950,12 @@ static __attribute__((noinline)) int real_owner_root_barrier_coverage(int setns)
 		 * would deny, so an Audit route here is a root or mount
 		 * operation Strict refuses: sticky history (shared_k3.h),
 		 * the sequence for an untracked task's setns into the
-		 * route's own mount namespace. */
+		 * route's own mount namespace, or with nstype 0 into a
+		 * namespace that is neither a mount nor a user one. */
 		se_k3_untracked_locked(
 			k3, untracked && se_k3_setns_own_locked(
-						 k3, a->incarnation, target));
+						 k3, a->incarnation,
+						 target >> 32, (__u32)target));
 	bpf_spin_unlock(&a->lock);
 	return coverage;
 }
@@ -2941,7 +2964,7 @@ static __attribute__((noinline)) int real_owner_root_barrier_coverage(int setns)
  * 0x20000 is CLONE_NEWNS). */
 #define ROOT_BARRIER_COVERED(task)                                      \
 	real_owner_root_barrier_coverage(op != ROOT_BARRIER_SETNS ? 0 : \
-					 arg == 0x20000		  ? 2 : \
+					 !arg || arg == 0x20000	  ? 2 : \
 								    1)
 /* The task_alloc body runs inline in
  * opaque_real_owner_child_source_candidate, before the product allocates

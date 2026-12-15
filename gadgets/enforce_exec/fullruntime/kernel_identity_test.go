@@ -135,7 +135,7 @@ func TestKernelCheckErrorNilSafe(t *testing.T) {
 // (AdmitKernel) and refused by the exec product gate only.
 func TestAdmitKernelWithoutTraceTargets(t *testing.T) {
 	k := arbitraryProductKernel()
-	k.traceTargetsErr = errors.New("kernel BTF has no traceable mntns_install")
+	k.traceTargetsErr = errors.New("kernel BTF has no traceable proc_ns_file")
 	useProductKernel(t, k)
 	if got, err := AdmitKernel(); err != nil || got.Release != k.release {
 		t.Fatalf("AdmitKernel: %+v %v, want admitted", got, err)

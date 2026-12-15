@@ -201,15 +201,15 @@ type sharedLiveCandidate struct {
 }
 
 // sharedCandidateAttachSet is the pinned steady-state trampoline attach set
-// of the shared candidate, D1 (LSM-only prototype): 17 links, 15 BPF LSM
-// hooks and 2 fentry/fexit: task_free 2 (the product release and the exec capsule's death
+// of the shared candidate, D1 (LSM-only prototype): 16 links, 15 BPF LSM
+// hooks and 1 fexit: task_free 2 (the product release and the exec capsule's death
 // retire), task_alloc 1, bprm_creds_for_exec 1 (the exec frame's begin),
 // bprm_check_security 1, bprm_committed_creds 1, the 7 root barrier
 // programs (gadgets/common/root_barrier.h; its task_alloc body runs inline in
 // the task_alloc source program) and the 2 programs of the executable-mapping
 // gate (full/shared_exec_map.h): mmap_file 1, file_mprotect 1; and, product
-// objects, the fentry and fexit of mntns_install (the setns target stash the
-// root barrier reads, K3; nativeattach.Rank orders them before the barrier).
+// objects, the fexit of proc_ns_file (the setns target stash the root barrier
+// reads, K3; nativeattach.Rank orders it before the barrier).
 // Every other program of the image must be disabled by its packaged
 // metadata.
 var sharedCandidateAttachSet = map[string]string{
@@ -232,8 +232,7 @@ var sharedCandidateAttachSet = map[string]string{
 	sharedExecMapMmap:     "bpf_lsm_mmap_file",
 	sharedExecMapMprotect: "bpf_lsm_file_mprotect",
 	// The root barrier's setns target (README, "Root barrier").
-	"real_owner_mntns_enter": "mntns_install",
-	"real_owner_mntns_exit":  "mntns_install",
+	sharedSetnsStashProgram: "proc_ns_file",
 }
 
 // sharedCandidateProbeSet is the pinned non-trampoline part of the steady
@@ -958,7 +957,7 @@ func sharedProductReady(health sharedLiveHealth, strictRefused error) error {
 // Degraded joins the live node's Degraded conditions (nil: none): a
 // fail-closed Degraded window, the image ledger (G020 ruling), a refused
 // adoption, a revision report, verdict loss, the overlay layout and
-// recursion misses of the K3 tracing programs (Audit to Strict refused on
+// recursion misses of the K3 setns target stash (Audit to Strict refused on
 // the whole node). It
 // never makes Ready fail. A node that is not live reports startup
 // incomplete.
@@ -998,7 +997,7 @@ func (n *NodeEnforcer) k3MissesDegraded() error {
 		return fmt.Errorf("live Audit to Strict switch refused on this node: %w", err)
 	}
 	if misses != 0 {
-		return fmt.Errorf("live Audit to Strict switch refused on this node until the agent restarts: the kernel skipped a K3 tracing program %d times (recursion_misses)", misses)
+		return fmt.Errorf("live Audit to Strict switch refused on this node until the agent restarts: the kernel skipped the K3 setns stash program %d times (recursion_misses)", misses)
 	}
 	return nil
 }
@@ -1170,7 +1169,7 @@ func (n *NodeEnforcer) ReleaseAfterDetach() error {
 }
 
 // startLiveCandidate borrows exactly the pinned attach set's native receipts
-// (17 trampoline links, task_free 2, plus the 5 pinned raw_tp/tp_btf links).
+// (16 trampoline links, task_free 2, plus the 5 pinned raw_tp/tp_btf links).
 // The eBPF operator published them only after the whole transaction attached;
 // their Check is the operator's nativeReadinessCheck (link present by ID,
 // same program). It then starts the product reaper over the borrowed

@@ -39,15 +39,14 @@ func TestOrderLifecycleMovementDecision(t *testing.T) {
 		"k_publisher":  lsm("task_prctl"),
 		"l_exit":       tracing("sched_process_exit", ebpf.AttachTraceRawTp),
 		"m_exec":       tracing("sched_process_exec", ebpf.AttachTraceRawTp),
-		// The K3 setns target: fexit, then fentry, then the root
-		// barrier's capable hook that reads it (by name it would be last).
-		"a_capable":     lsm("capable"),
-		"a_mntns_enter": tracing("mntns_install", ebpf.AttachTraceFEntry),
-		"z_mntns_exit":  tracing("mntns_install", ebpf.AttachTraceFExit),
+		// The K3 setns target, then the root barrier's capable hook that
+		// reads it (by name it would be last).
+		"a_capable": lsm("capable"),
+		"z_ns_file": tracing("proc_ns_file", ebpf.AttachTraceFExit),
 	}
 	// D1: the sched_process_exec tp_btf (kernel witness) attaches after the
 	// exec terminals (including lsm/bprm_committed_creds and tp_btf/sys_exit).
-	want := []string{"h_free", "l_exit", "g_alloc", "i_alloc", "z_mntns_exit", "a_mntns_enter", "a_capable", "e_migrate", "f_newtask", "j_command", "k_publisher", "d1_committed", "d2_sys_exit", "d_terminal", "c_entry", "m_exec", "b_begin", "a_check"}
+	want := []string{"h_free", "l_exit", "g_alloc", "i_alloc", "z_ns_file", "a_capable", "e_migrate", "f_newtask", "j_command", "k_publisher", "d1_committed", "d2_sys_exit", "d_terminal", "c_entry", "m_exec", "b_begin", "a_check"}
 	for range 20 { // map order is random; the result must not be
 		if got := Order(programs); !reflect.DeepEqual(got, want) {
 			t.Fatalf("order %v, want %v", got, want)

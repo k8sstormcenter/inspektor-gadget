@@ -72,9 +72,12 @@ se_k3_sticky_locked(struct se_k3_route *k)
  *          could not reach before, so nothing it hands on (an fd passed
  *          to a tracked task) outlives it. A setns into any other
  *          namespace (the host's, another container's) could leave such
- *          an fd behind and stays sticky. What else outlives the entry (a
- *          mount, unshare, chroot, pivot_root) is its own root barrier
- *          operation, which stays sticky.
+ *          an fd behind and stays sticky. With nstype 0 it can also join a
+ *          network, IPC, UTS, PID, cgroup or time namespace, which the
+ *          barrier allows under Strict when setns names the type. What
+ *          else outlives the entry (a mount, unshare, chroot,
+ *          pivot_root) is its own root barrier operation, which stays
+ *          sticky.
  * The sequence moves. A tracked task leaves no mark the census counts:
  * sticky, as before. */
 static __attribute__((always_inline)) inline void
@@ -86,69 +89,68 @@ se_k3_untracked_locked(struct se_k3_route *k, int untracked)
 		se_k3_sticky_locked(k);
 }
 
-/* A root barrier setns, route lock held: 1 when its target (target: the
- * inum of the nsfs file setns holds, 0 when it is not provably one, see
- * real_owner_setns_target) is the mount namespace stamped in this
- * incarnation's cell. Any other target, an unstamped cell or a cell of
- * another incarnation is 0: sticky. */
+/* A root barrier setns by an untracked task, route lock held: 1 when it is
+ * live history. kind and inum are those of the namespace file setns holds
+ * (se_k3_ns_target), 0 when not proven.
+ *   CLONE_NEWNS: only the mount namespace stamped in this incarnation's
+ *     cell;
+ *   the network, IPC, UTS, PID, cgroup and time namespaces: any. A setns
+ *     that names one of these types is never judged (root_barrier.h); only
+ *     nstype 0 (crun) brings it here, and it changes no root, mount or
+ *     file, like the named one.
+ * A user namespace, an unknown kind, an unproven target, an unstamped cell
+ * or a cell of another incarnation is 0: sticky. */
+#define SE_K3_NEWNS 0x00020000
+/* CLONE_NEWTIME, NEWCGROUP, NEWUTS, NEWIPC, NEWPID, NEWNET */
+#define SE_K3_NEW_OTHER                                                   \
+	(0x00000080 | 0x02000000 | 0x04000000 | 0x08000000 | 0x20000000 | \
+	 0x40000000)
 static __attribute__((always_inline)) inline int
 se_k3_setns_own_locked(const struct se_k3_route *k, __u32 incarnation,
-		       __u32 target)
+		       __u32 kind, __u32 inum)
 {
-	return k && incarnation && k->incarnation == incarnation && k->mntns &&
-	       target == k->mntns;
+	if (!k || !incarnation || k->incarnation != incarnation || !k->mntns)
+		return 0;
+	if (kind == SE_K3_NEWNS)
+		return inum == k->mntns;
+	return kind && !(kind & ~SE_K3_NEW_OTHER) && !(kind & (kind - 1));
 }
 
-/* The setns target stash (the product's real_owner_mntns_stashes, task
- * storage): mntns_install's fentry writes it (se_k3_mntns_enter), its fexit
- * clears it (se_k3_mntns_exit), the barrier reads it
- * (se_k3_mntns_target). faults is the node's fault count
- * (real_owner_mntns_faults): every failed storage helper of the fentry or
+/* The setns target stash (the product's real_owner_ns_stashes, task
+ * storage): the fexit of proc_ns_file writes it on every call
+ * (se_k3_ns_note), the barrier reads it (se_k3_ns_target). faults is the
+ * node's fault count (real_owner_ns_faults): every failed storage helper of
  * the fexit bumps it, and a stash is read only under the count it was
- * written under, so one that a failure left behind is never read. */
-struct se_k3_mntns_stash {
+ * written under, so one that a failed write left behind is never read. */
+struct se_k3_ns_stash {
+	__u32 kind; /* CLONE_NEW*, 0: not a namespace file */
 	__u32 inum;
-	__u32 budget;
 	__u64 faults;
 };
 static __attribute__((always_inline)) inline __u64
-se_k3_mntns_faults(__u64 *faults)
+se_k3_ns_faults(__u64 *faults)
 {
 	return __sync_fetch_and_add(faults, 0);
 }
-/* The fentry: v is the task's stash (created), or 0 when the helper
- * failed. 2: mntns_install's CAP_SYS_ADMIN checks. */
+/* v is the task's stash (created), or 0 when the helper failed. */
 static __attribute__((always_inline)) inline void
-se_k3_mntns_enter(struct se_k3_mntns_stash *v, __u64 *faults, __u32 inum)
+se_k3_ns_note(struct se_k3_ns_stash *v, __u64 *faults, __u32 kind, __u32 inum)
 {
 	if (!v) {
 		__sync_fetch_and_add(faults, 1);
 		return;
 	}
+	v->kind = kind;
 	v->inum = inum;
-	v->budget = 2;
-	v->faults = se_k3_mntns_faults(faults);
+	v->faults = se_k3_ns_faults(faults);
 }
-/* The fexit: v is the task's stash, or 0 when the helper failed (or no
- * stash exists: the fentry failed and already counted). */
-static __attribute__((always_inline)) inline void
-se_k3_mntns_exit(struct se_k3_mntns_stash *v, __u64 *faults)
+/* The barrier's read: kind << 32 | inum, or 0 (sticky). */
+static __attribute__((always_inline)) inline __u64
+se_k3_ns_target(const struct se_k3_ns_stash *v, __u64 *faults)
 {
-	if (!v) {
-		__sync_fetch_and_add(faults, 1);
-		return;
-	}
-	v->inum = 0;
-	v->budget = 0;
-}
-/* The barrier's read: one check of the budget, or 0 (sticky). */
-static __attribute__((always_inline)) inline __u32
-se_k3_mntns_target(struct se_k3_mntns_stash *v, __u64 *faults)
-{
-	if (!v || !v->budget || v->faults != se_k3_mntns_faults(faults))
+	if (!v || v->faults != se_k3_ns_faults(faults))
 		return 0;
-	v->budget--;
-	return v->inum;
+	return (__u64)v->kind << 32 | v->inum;
 }
 
 /* A first publication's commit, route lock held: the new incarnation

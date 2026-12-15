@@ -96,7 +96,7 @@ type productCommander struct {
 	// slot's last class-change refusal (ClassChangeEligibility).
 	classChange bool
 	// k3Misses reads the kernel recursion misses of the K3 setns target
-	// stash (sharedMntnsRecursionMisses). nil with classChange: every
+	// stash (sharedSetnsStashMisses). nil with classChange: every
 	// census is history unknown.
 	k3Misses      func() (uint64, error)
 	classRefusals sharedClassRefusals

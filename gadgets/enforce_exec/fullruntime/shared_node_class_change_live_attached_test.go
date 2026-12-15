@@ -295,8 +295,8 @@ func TestSharedNodeClassChangeDrainAttached(t *testing.T) {
 }
 
 // TestSharedNodeClassChangeStashMissesAttached (#83 round 5): the live
-// commander reads the real recursion misses of the K3 tracing
-// programs (zero on this node), and a nonzero count (forced through the
+// commander reads the real recursion misses of the setns target
+// stash program (zero on this node), and a nonzero count (forced through the
 // reader: a real trampoline recursion miss cannot be provoked on demand)
 // makes the census history unknown: no eligibility, the Audit -> Strict
 // publish refused with ErrSharedClassChangeUnstamped (never
@@ -348,7 +348,7 @@ func TestSharedNodeClassChangeStashMissesAttached(t *testing.T) {
 	if route := mustRoute(t, publisher, slot); route.Class != sharedClassAudit {
 		t.Fatalf("route %+v after the refused switch, want Audit kept", route)
 	}
-	if err := e.node.Degraded(e.gc); err == nil || !strings.Contains(err.Error(), "skipped a K3 tracing program 1 times") {
+	if err := e.node.Degraded(e.gc); err == nil || !strings.Contains(err.Error(), "skipped the K3 setns stash program 1 times") {
 		t.Fatalf("node Degraded with a miss: %v, want the K3 reason", err)
 	}
 	t.Logf("STASH MISSES: live reader 0, forced miss refused as unknown history, Audit kept")

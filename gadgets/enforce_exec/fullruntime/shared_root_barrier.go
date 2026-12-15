@@ -68,14 +68,14 @@ func sharedRootBarrierHooks(receipts map[string]*operators.NativeAttachment) ([]
 // (ErrSharedNodeNotReady): the node never starts. After start, the link of
 // each rb_* program is a pinned attach receipt, checked on every Ready like
 // the others (sharedLiveHealth.checks). It then proves the K3 setns target
-// stash runs (proveSharedMntnsStash).
+// stash runs (proveSharedSetnsStash).
 func verifySharedRootBarrier(gc operators.GadgetContext, receipts map[string]*operators.NativeAttachment) error {
 	hooks, err := sharedRootBarrierHooks(receipts)
 	if err == nil {
 		err = rootbarrier.Verify(gc, hooks)
 	}
 	if err == nil {
-		err = proveSharedMntnsStash(receipts)
+		err = proveSharedSetnsStash(receipts)
 	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrSharedNodeNotReady, err)
@@ -112,54 +112,51 @@ func borrowSharedRootBarrierFaults(gc operators.GadgetContext) (sharedRootBarrie
 	}, nil
 }
 
-// sharedMntnsPrograms are the K3 setns target stash: the fentry and fexit of
-// mntns_install, which the root barrier's capable hook reads (README, "Root
-// barrier"). mntns_install runs only on a mount namespace setns, never
-// during a fork, exec and exit, so the attach canary does not wait for them
-// (runSharedAttachCanary): proveSharedMntnsStash does, at the barrier's
-// start check.
-var sharedMntnsPrograms = map[string]bool{
-	"real_owner_mntns_enter": true,
-	"real_owner_mntns_exit":  true,
-}
+// sharedSetnsStashProgram is the K3 setns target stash: the fexit of
+// proc_ns_file, which the root barrier's capable hook reads (README, "Root
+// barrier"). proc_ns_file does not run during a fork, exec and exit, so the
+// attach canary does not wait for it (runSharedAttachCanary):
+// proveSharedSetnsStash does, at the barrier's start check.
+const sharedSetnsStashProgram = "real_owner_ns_file"
 
-// sharedMntnsRecursionMisses sums the kernel recursion misses
-// (bpf_prog_info.recursion_misses) of the stash programs. A fentry or fexit
-// is a TRACING program: the trampoline skips it, with no fault in the stash,
-// when it is re-entered on the same CPU (a task preempted inside it under
-// preempt=full or voluntary). A skipped fexit can leave a stash that a
-// later setns with a skipped fentry reads, so the census counts any miss
-// as unknown history (ErrSharedClassChangeUnstamped). Misses only grow for
-// the programs' lifetime: the refusal lasts until the node restarts.
-func sharedMntnsRecursionMisses(programs []ebpf.ProgramID) func() (uint64, error) {
+// sharedSetnsStashMisses reads the kernel recursion misses
+// (bpf_prog_info.recursion_misses) of the stash program. A fexit is a
+// TRACING program: the trampoline skips it, with no fault in the stash, when
+// it is re-entered on the same CPU (a task preempted inside it under
+// preempt=full or voluntary). A setns whose runs were both skipped reads the
+// stash of an earlier one, so the census counts any miss as unknown history
+// (ErrSharedClassChangeUnstamped). Misses only grow for the program's
+// lifetime: the refusal lasts until the node restarts. program 0: no attach
+// receipt, an error.
+func sharedSetnsStashMisses(program ebpf.ProgramID) func() (uint64, error) {
 	return func() (uint64, error) {
-		if len(programs) != len(sharedMntnsPrograms) {
-			return 0, fmt.Errorf("setns target stash: %d of %d attach receipts", len(programs), len(sharedMntnsPrograms))
+		if program == 0 {
+			return 0, fmt.Errorf("setns target stash: no attach receipt for %s", sharedSetnsStashProgram)
 		}
-		var total uint64
-		for _, id := range programs {
-			p, err := ebpf.NewProgramFromID(id)
-			if err != nil {
-				return 0, fmt.Errorf("setns target stash: program %d: %w", id, err)
-			}
-			st, err := p.Stats()
-			p.Close()
-			if err != nil {
-				return 0, fmt.Errorf("setns target stash: recursion misses: %w", err)
-			}
-			total += st.RecursionMisses
+		st, err := sharedProgramStats(program)
+		if err != nil {
+			return 0, fmt.Errorf("setns target stash: recursion misses: %w", err)
 		}
-		return total, nil
+		return st.RecursionMisses, nil
 	}
 }
 
-// sharedMntnsProbe makes one setns into this process's own mount namespace
+func sharedProgramStats(id ebpf.ProgramID) (*ebpf.ProgramStats, error) {
+	p, err := ebpf.NewProgramFromID(id)
+	if err != nil {
+		return nil, fmt.Errorf("program %d: %w", id, err)
+	}
+	defer p.Close()
+	return p.Stats()
+}
+
+// sharedSetnsProbe makes one setns into this process's own mount namespace
 // on a thread of its own that exits after it (locked, never unlocked). The
 // thread shares its fs with the other threads, so the kernel refuses the
-// setns inside mntns_install (EINVAL): both stash programs run and nothing
+// setns inside mntns_install (EINVAL): the stash program runs and nothing
 // changes. The agent's cgroup has no route, so the barrier allows it.
 // A variable for tests.
-var sharedMntnsProbe = func() error {
+var sharedSetnsProbe = func() error {
 	done := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
@@ -173,51 +170,34 @@ var sharedMntnsProbe = func() error {
 	return <-done
 }
 
-// proveSharedMntnsStash requires that both stash programs' run counts
-// increase across sharedMntnsProbe (BPF run statistics enabled for its own
-// duration). A program that never ran is node NotReady, like a silent hook
-// of the attach canary.
-func proveSharedMntnsStash(receipts map[string]*operators.NativeAttachment) error {
+// proveSharedSetnsStash requires that the stash program's run count
+// increases across sharedSetnsProbe (BPF run statistics enabled for its own
+// duration). It proves that this kernel's setns reaches proc_ns_file (an LTO
+// kernel could inline it). A program that never ran is node NotReady, like a
+// silent hook of the attach canary.
+func proveSharedSetnsStash(receipts map[string]*operators.NativeAttachment) error {
+	r := receipts[sharedSetnsStashProgram]
+	if r == nil {
+		return fmt.Errorf("setns target stash: no attach receipt for %s", sharedSetnsStashProgram)
+	}
 	stats, err := ebpf.EnableStats(uint32(unix.BPF_STATS_RUN_TIME))
 	if err != nil {
 		return fmt.Errorf("setns target stash: BPF run statistics: %w", err)
 	}
 	defer stats.Close()
-	runs := func() (map[string]uint64, error) {
-		out := map[string]uint64{}
-		for name := range sharedMntnsPrograms {
-			r := receipts[name]
-			if r == nil {
-				return nil, fmt.Errorf("setns target stash: no attach receipt for %s", name)
-			}
-			p, err := ebpf.NewProgramFromID(ebpf.ProgramID(r.ProgramID))
-			if err != nil {
-				return nil, fmt.Errorf("setns target stash: program %s: %w", name, err)
-			}
-			st, err := p.Stats()
-			p.Close()
-			if err != nil {
-				return nil, fmt.Errorf("setns target stash: program %s: %w", name, err)
-			}
-			out[name] = st.RunCount
-		}
-		return out, nil
-	}
-	before, err := runs()
+	before, err := sharedProgramStats(ebpf.ProgramID(r.ProgramID))
 	if err != nil {
-		return err
+		return fmt.Errorf("setns target stash: %w", err)
 	}
-	if err := sharedMntnsProbe(); err != nil {
+	if err := sharedSetnsProbe(); err != nil {
 		return fmt.Errorf("setns target stash: probe: %w", err)
 	}
-	after, err := runs()
+	after, err := sharedProgramStats(ebpf.ProgramID(r.ProgramID))
 	if err != nil {
-		return err
+		return fmt.Errorf("setns target stash: %w", err)
 	}
-	for name := range sharedMntnsPrograms {
-		if after[name] <= before[name] {
-			return fmt.Errorf("setns target stash: %s (mntns_install) attached but never ran during a setns", name)
-		}
+	if after.RunCount <= before.RunCount {
+		return fmt.Errorf("setns target stash: %s (proc_ns_file) attached but never ran during a setns", sharedSetnsStashProgram)
 	}
 	return nil
 }

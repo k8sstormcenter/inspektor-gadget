@@ -81,7 +81,7 @@ var ErrSharedClassChangeTainted = errors.New("class change from Audit to Strict 
 // ErrSharedClassChangeUnstamped means the route's K3 history is unknown, not
 // tainted: the census read a K3 cell that does not belong to the route's
 // incarnation, or the setns target stash lost a call (a kernel recursion
-// miss of its fentry or fexit, sharedMntnsRecursionMisses, or misses that
+// miss of its program, sharedSetnsStashMisses, or misses that
 // cannot be read). It does not wrap ErrSharedClassChangeTainted (no restart
 // wording) and nothing is committed. The product census never returns it:
 // the first publication stamps the cell under the route lock in the same

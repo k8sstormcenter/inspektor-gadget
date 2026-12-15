@@ -37,7 +37,7 @@ const (
 	// floor (sharedProductMinRelease), or its version cannot be read.
 	KernelCheckMinRelease = "min-release"
 	// KernelCheckTraceTarget: the kernel BTF has no traceable function
-	// the product's fentry/fexit programs attach to (mntns_install, the
+	// the product's fentry/fexit programs attach to (proc_ns_file, the
 	// K3 setns target), or not with the expected prototype. Without it the product object does not
 	// load, so the exec product gate refuses up front. Only that gate runs
 	// the check (admitExecKernel), never AdmitKernel: the other sections

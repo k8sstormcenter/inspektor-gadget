@@ -165,9 +165,9 @@ func TestSharedProductKernelGate(t *testing.T) {
 		"ftrace read error":          {func(k *fakeProductKernel) { k.ftraceErr = os.ErrPermission }, KernelCheckFtrace, "ftrace_enabled"},
 		"other arch":                 {func(k *fakeProductKernel) { k.arch = "riscv64" }, KernelCheckArch, "requires one of amd64, arm64, running on riscv64"},
 		"uname arch spelling":        {func(k *fakeProductKernel) { k.arch = "aarch64" }, KernelCheckArch, "running on aarch64"},
-		"no mntns_install": {func(k *fakeProductKernel) {
-			k.traceTargetsErr = errors.New("kernel BTF has no traceable mntns_install")
-		}, KernelCheckTraceTarget, "no traceable mntns_install"},
+		"no proc_ns_file": {func(k *fakeProductKernel) {
+			k.traceTargetsErr = errors.New("kernel BTF has no traceable proc_ns_file")
+		}, KernelCheckTraceTarget, "no traceable proc_ns_file"},
 	}
 	for kname, healthy := range productGateKernels() {
 		useProductKernel(t, healthy)

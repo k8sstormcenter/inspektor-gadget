@@ -1,9 +1,9 @@
 /* Copyright 2026 The Inspektor Gadget authors
  * SPDX-License-Identifier: Apache-2.0 */
 /* The fd-table race of an untracked setns (review round 2 of #83), for
- * TestSharedNodeClassChangeEntrySetnsRaceAttached: setns_race HOST OWN N.
+ * TestSharedNodeClassChangeEntrySetnsRaceAttached: setns_race HOST OWN N NSTYPE.
  * Each round puts the HOST mount namespace file at fd 5 and calls
- * setns(5, CLONE_NEWNS), while a sibling sharing the fd table and memory
+ * setns(5, NSTYPE), while a sibling sharing the fd table and memory
  * (CLONE_FILES | CLONE_VM, not CLONE_FS) waits for the call to start,
  * replaces fd 5 with the OWN namespace file and unshares its fd table, so
  * the caller's table is unshared again. A judge that reads fd 5 at the
@@ -45,11 +45,12 @@ static ino_t mnt_ino(void)
 
 int main(int argc, char **argv)
 {
-	if (argc != 4)
+	if (argc != 5)
 		return 2;
 	int host_fd = open(argv[1], O_RDONLY | O_CLOEXEC);
 	own_fd = open(argv[2], O_RDONLY | O_CLOEXEC);
 	long rounds = atol(argv[3]);
+	int nstype = (int)strtoul(argv[4], 0, 0);
 	struct stat host;
 	if (host_fd < 0 || own_fd < 0 || fstat(host_fd, &host) ||
 	    setns(own_fd, CLONE_NEWNS))
@@ -66,7 +67,7 @@ int main(int argc, char **argv)
 		if (pid < 0)
 			return perror("clone"), 1;
 		atomic_store(&go, 1);
-		(void)setns(5, CLONE_NEWNS);
+		(void)setns(5, nstype);
 		waitpid(pid, 0, 0);
 		if (mnt_ino() == host.st_ino) {
 			joined_host++;

@@ -664,9 +664,9 @@ func sharedProductSmokeCodes(out string) (string, string) {
 
 // sharedProductLinks is the product node's link count (S1: 6 BPF LSM + 5
 // tracepoint links, the 7 root barrier links, the 2 mapping gate links and
-// the 2 mntns_install links of the K3 setns target; the restart child's
+// the proc_ns_file link of the K3 setns target; the restart child's
 // check was still the pre-D1 16).
-const sharedProductLinks = 22
+const sharedProductLinks = 21
 
 // sharedProductChrootDenials is the root barrier's chroot denial count of the
 // node's collection.
