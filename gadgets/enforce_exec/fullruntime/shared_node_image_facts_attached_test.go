@@ -149,8 +149,10 @@ func newSharedImageFixture(t *testing.T, base, name, memfdHelper string) *shared
 	return f
 }
 
-// startSharedPipeInitImage is startSharedPipeInitShell chrooted into the
-// fixture's overlay: the init's root mount is the container overlay.
+// startSharedPipeInitImage is startSharedPipeInitShell on the fixture's
+// overlay: the init's root is the container overlay and the root of its mount
+// namespace (adoption refuses a chroot: AdoptionRootNotNamespaceRoot). It
+// returns once the init runs. Needs python3 on the node.
 func startSharedPipeInitImage(t *testing.T, cgroup, name string, f *sharedOverlayFixture) *sharedPipeInit {
 	t.Helper()
 	dir, err := os.Open(cgroup)
@@ -158,10 +160,17 @@ func startSharedPipeInitImage(t *testing.T, cgroup, name string, f *sharedOverla
 		t.Fatal(err)
 	}
 	defer dir.Close()
-	cmd := exec.Command("/usr/bin/bash", "-c", sharedPipeInitScript)
-	cmd.Args[0] = name
+	// pivot_root as a container runtime does (python3: one process, so the
+	// init keeps its PID), then exec the init from the overlay.
+	cmd := exec.Command("/usr/bin/python3", "-c", `import ctypes,os,sys
+l=ctypes.CDLL(None,use_errno=True)
+os.chdir(sys.argv[1])
+for r in (lambda: l.syscall(int(sys.argv[4]),b".",b"."), lambda: l.umount2(b".",2)):
+    if r(): sys.exit("pivot: "+os.strerror(ctypes.get_errno()))
+os.chdir("/")
+os.execv("/usr/bin/bash",[sys.argv[2],"-c",sys.argv[3]])`, f.merged, name, sharedPipeInitScript, strconv.Itoa(unix.SYS_PIVOT_ROOT))
 	cmd.Dir = "/"
-	cmd.SysProcAttr = &syscall.SysProcAttr{Chroot: f.merged, Unshareflags: syscall.CLONE_NEWNS, UseCgroupFD: true, CgroupFD: int(dir.Fd())}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Unshareflags: syscall.CLONE_NEWNS, UseCgroupFD: true, CgroupFD: int(dir.Fd())}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -181,6 +190,16 @@ func startSharedPipeInitImage(t *testing.T, cgroup, name string, f *sharedOverla
 	}
 	p.ino = st.Ino
 	t.Cleanup(p.stop)
+	for i := 0; ; i++ {
+		comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", cmd.Process.Pid))
+		if string(comm) == "bash\n" {
+			break
+		}
+		if i == 500 {
+			t.Fatalf("init %s never became bash: %q", name, comm)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	return p
 }
 
