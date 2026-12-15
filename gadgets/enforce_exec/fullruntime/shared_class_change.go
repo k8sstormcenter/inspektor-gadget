@@ -78,7 +78,7 @@ var (
 // *SharedClassChangeTaintedError gives the counts.
 var ErrSharedClassChangeTainted = errors.New("class change from Audit to Strict refused: the route has Audit history (restart required)")
 
-// ErrSharedClassChangeUnstamped: the route's K3 history is unknown, not
+// ErrSharedClassChangeUnstamped means the route's K3 history is unknown, not
 // tainted: the census read a K3 cell that does not belong to the route's
 // incarnation, or the setns target stash lost a call (a kernel recursion
 // miss of its fentry or fexit, sharedMntnsRecursionMisses, or misses that
@@ -320,8 +320,12 @@ func (c *productCommander) census(ctx context.Context, slot uint32, cgroup uint6
 	if c.k3Misses == nil {
 		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: no setns stash recursion reader: %w", slot, ErrSharedClassChangeUnstamped)
 	}
-	if misses, rerr := c.k3Misses(); rerr != nil || misses != 0 {
-		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: setns stash recursion misses %d (%v): %w", slot, misses, rerr, ErrSharedClassChangeUnstamped)
+	misses, rerr := c.k3Misses()
+	if rerr != nil {
+		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: setns stash recursion misses: %w: %w", slot, rerr, ErrSharedClassChangeUnstamped)
+	}
+	if misses != 0 {
+		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: setns stash recursion misses %d: %w", slot, misses, ErrSharedClassChangeUnstamped)
 	}
 	return census, err
 }
