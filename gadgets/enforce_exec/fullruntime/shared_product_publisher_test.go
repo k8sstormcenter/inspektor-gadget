@@ -553,3 +553,40 @@ func TestProductPublisherUnarmedIsTerminal(t *testing.T) {
 		t.Fatalf("unarmed verify: %v", err)
 	}
 }
+
+// hangingRecycle is a commander whose recycle runs until its context ends.
+type hangingRecycle struct {
+	*sharedFakeCommander
+	started chan struct{}
+}
+
+func (c *hangingRecycle) recycle(ctx context.Context, _ uint32) (uint32, error) {
+	close(c.started)
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+	}
+	return 0, errors.New("recycle ended")
+}
+
+// TestProductPublisherCloseEndsPollerRecycle: Close ends the recycle of a
+// refused adoption's poller (fail runs it under a context Close does not
+// cancel) instead of waiting for it.
+func TestProductPublisherCloseEndsPollerRecycle(t *testing.T) {
+	p, _ := newTestProductPublisher(&sharedFakeCommander{}, &sharedFakeThreads{})
+	cmd := &hangingRecycle{sharedFakeCommander: &sharedFakeCommander{}, started: make(chan struct{})}
+	p.cmd = cmd
+	p.pollers.Add(1)
+	go func() {
+		defer p.pollers.Done()
+		p.release(context.WithoutCancel(p.pollCtx), 0, 11)
+	}()
+	<-cmd.started
+	start := time.Now()
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("Close took %v", took)
+	}
+}

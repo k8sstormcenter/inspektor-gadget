@@ -799,3 +799,46 @@ func TestProductCommanderRecycledSlotDrainReportEnds(t *testing.T) {
 		t.Fatalf("new cgroup inherited %+v", st)
 	}
 }
+
+// TestProductCommanderEarlierPendingReleaseCancelled: the release of an
+// earlier revision's object (not committed) ends with the context of the
+// operation that resolves it: after a RETIRE during which it ends, no
+// RECLAIM follows. The object is an orphan and the next stage frees it.
+func TestProductCommanderEarlierPendingReleaseCancelled(t *testing.T) {
+	f := newSharedReadbackFixture(t)
+	installSharedArenaKernel(f.sharedCommanderFixture)
+	policy, compiled := sharedCompiledTestPolicy(t)
+	object, generation, err := f.cmd.stage(t.Context(), compiled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cmd.mu.Lock()
+	f.cmd.slots[0].pending = &productPending{object: object, generation: generation, expected: f.generation()}
+	f.cmd.mu.Unlock()
+	f.cmd.settle(object)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stage := f.fakes["opaque_real_policy_stage"]
+	respond := stage.respond
+	stage.respond = func(r []byte) uint32 {
+		if binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) == sharedStageRetire {
+			defer cancel()
+		}
+		return respond(r)
+	}
+	before := len(stage.requests)
+	if _, err := f.cmd.revise(ctx, 0, 0xc0, policy); !errors.Is(err, context.Canceled) {
+		t.Errorf("revise: %v, want context.Canceled", err)
+	}
+	if ops := sharedStageOps(stage.requests[before:]); len(ops) != 1 || ops[0] != sharedStageRetire {
+		t.Errorf("stage ops %v, want RETIRE only", ops)
+	}
+	if n := f.cmd.orphaned(); n != 1 {
+		t.Errorf("%d orphans, want 1", n)
+	}
+	stage.respond = respond
+	next, _, err := f.cmd.stage(t.Context(), compiled)
+	if err != nil || f.cmd.orphaned() != 0 {
+		t.Fatalf("next stage: object %d %v, %d orphans", next, err, f.cmd.orphaned())
+	}
+}

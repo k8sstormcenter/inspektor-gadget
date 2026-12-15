@@ -51,8 +51,9 @@ const sharedRecycleMaxDelay = time.Second
 // AdoptionReport returns every slot whose root-task adoption was refused
 // (reported until the slot is recycled; Degraded), every MigratedAfterRelease
 // residual (reported until node teardown; Degraded) and the per-node refusal
-// counters by reason (AdoptionStuck and MigratedAfterRelease included). Without an adopting
-// publisher it reports nothing.
+// counters by reason (AdoptionStuck and MigratedAfterRelease included), with
+// the number of policy objects held now by a failed release
+// (PolicyObjectsOrphaned). Without an adopting publisher it reports nothing.
 func (n *NodeEnforcer) AdoptionReport() ([]SharedAdoptionStatus, map[string]uint64, error) {
 	publisher, err := n.livePublisher(false)
 	if err != nil {

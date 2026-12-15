@@ -80,6 +80,15 @@ const AdoptionStuck = "AdoptionStuck"
 // withdrawn or the slot recycled.
 const PublishUnconfirmed = "PublishUnconfirmed"
 
+// PolicyObjectsOrphaned is the number of policy objects held now because
+// their release failed (refused, or still pinned after a recycle), in the
+// counters of AdoptionReport. Each later stage retries them, so it goes down
+// again; it is not Degraded on its own: a pinned object is normal.
+const PolicyObjectsOrphaned = "PolicyObjectsOrphaned"
+
+// sharedOrphanReporter is a commander that can hold orphaned objects.
+type sharedOrphanReporter interface{ orphaned() int }
+
 // MigratedAfterRelease is the Degraded report of a refused Strict adoption
 // whose cgroup held tasks again right after its route was withdrawn: a task
 // migrated in between the empty poll and the withdrawal, and the WITHDRAWN
@@ -496,7 +505,9 @@ func (p *productRoutePublisher) release(ctx context.Context, slot uint32, cgroup
 	}
 	for k, step := range []func() (uint32, error){
 		func() (uint32, error) { return p.cmd.withdraw(ctx, slot, cgroup) },
-		func() (uint32, error) { return p.cmd.recycle(ctx, slot) },
+		// Under pollCtx: the route is withdrawn, so Close need not wait for
+		// the slot's cleanup.
+		func() (uint32, error) { return p.cmd.recycle(p.pollCtx, slot) },
 	} {
 		name := [...]string{"withdraw", "recycle"}[k]
 		if k == 1 {
@@ -668,7 +679,8 @@ func (p *productRoutePublisher) Recycle(ctx context.Context, slot uint32, cgroup
 }
 
 // adoptionReport returns every reported slot (MigratedAfterRelease reports
-// included) and the per-node counters.
+// included) and the per-node counters, with PolicyObjectsOrphaned while any
+// object is orphaned.
 func (p *productRoutePublisher) adoptionReport() ([]SharedAdoptionStatus, map[string]uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -678,14 +690,41 @@ func (p *productRoutePublisher) adoptionReport() ([]SharedAdoptionStatus, map[st
 	}
 	slots = append(slots, p.migrated...)
 	slices.SortFunc(slots, func(a, b SharedAdoptionStatus) int { return cmp.Compare(a.Slot, b.Slot) })
-	return slots, maps.Clone(p.counts)
+	counts := maps.Clone(p.counts)
+	if r, ok := p.cmd.(sharedOrphanReporter); ok {
+		if n := r.orphaned(); n != 0 {
+			counts[PolicyObjectsOrphaned] = uint64(n)
+		}
+	}
+	return slots, counts
 }
 
 func (p *productRoutePublisher) Route(slot uint32) (SharedRouteState, error) {
 	return p.cmd.route(slot)
 }
 
-// Close stops the stuck-slot pollers. Latched slots are destroyed with the
+// startImageRetry retries the image index's faulted discards at each tick
+// of every, so a one-time teardown failure heals. The goroutine belongs to
+// p: Close cancels pollCtx and joins it (pollers.Wait); each retry is
+// bounded by sharedTeardownTimeout.
+func (p *productRoutePublisher) startImageRetry(c *productCommander, every time.Duration) {
+	p.pollers.Add(1)
+	go func() {
+		defer p.pollers.Done()
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-p.pollCtx.Done():
+				return
+			case <-t.C:
+				c.retryImages(p.pollCtx)
+			}
+		}
+	}()
+}
+
+// Close stops the stuck-slot pollers and the image retry. Latched slots are destroyed with the
 // collection.
 func (p *productRoutePublisher) Close() error {
 	p.cancel()
