@@ -95,7 +95,11 @@ var ErrSharedClassChangeTainted = errors.New("class change from Audit to Strict 
 //     nonzero count (shared_product_commander, below).
 //
 // So the stamping invariant holds in the kernel, but a Go caller can still
-// get ErrSharedClassChangeUnstamped from the miss read.
+// get ErrSharedClassChangeUnstamped from the miss read. The miss read runs
+// after the census reply, so no publication was sent; the four returns pass
+// the error through active(...), so on a route still read ACTIVE it also
+// wraps ErrSharedRevisionNotCommitted: the switch committed nothing and the
+// Audit route is still in force, not an unknown outcome that stays pending.
 var ErrSharedClassChangeUnstamped = errors.New("class change census: the route's K3 history is unknown")
 
 // SharedClassChangeTaintedError is ErrSharedClassChangeTainted with the
@@ -343,7 +347,7 @@ func (c *productCommander) census(ctx context.Context, slot uint32, cgroup uint6
 		return census, active(err)
 	}
 	if !census.Stamped {
-		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: %w", slot, ErrSharedClassChangeUnstamped)
+		return SharedClassChangeCensus{}, active(fmt.Errorf("census: route slot %d: %w", slot, ErrSharedClassChangeUnstamped))
 	}
 	// After the census reply: a skip is counted before the capable check
 	// it misleads, and the counts only grow, so a zero read here proves no
@@ -351,14 +355,14 @@ func (c *productCommander) census(ctx context.Context, slot uint32, cgroup uint6
 	// ones during it). This read is still under the caller's slot lock, the
 	// same hold as the census and the commit.
 	if c.k3Misses == nil {
-		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: no setns stash recursion reader: %w", slot, ErrSharedClassChangeUnstamped)
+		return SharedClassChangeCensus{}, active(fmt.Errorf("census: route slot %d: no setns stash recursion reader: %w", slot, ErrSharedClassChangeUnstamped))
 	}
 	misses, rerr := c.k3Misses()
 	if rerr != nil {
-		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: setns stash recursion misses: %w: %w", slot, rerr, ErrSharedClassChangeUnstamped)
+		return SharedClassChangeCensus{}, active(fmt.Errorf("census: route slot %d: setns stash recursion misses: %w: %w", slot, rerr, ErrSharedClassChangeUnstamped))
 	}
 	if misses != 0 {
-		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: setns stash recursion misses %d: %w", slot, misses, ErrSharedClassChangeUnstamped)
+		return SharedClassChangeCensus{}, active(fmt.Errorf("census: route slot %d: setns stash recursion misses %d: %w", slot, misses, ErrSharedClassChangeUnstamped))
 	}
 	return census, nil
 }

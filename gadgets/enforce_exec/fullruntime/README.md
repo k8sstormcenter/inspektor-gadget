@@ -1569,6 +1569,11 @@ User-approved G025 capacity thresholds:
     still running, and the route read again after the failure is the
     same ACTIVE route (incarnation, cgroup, generation): that route is
     still in force. A free, foreign or not-ACTIVE route is returned without it.
+    The post-reply setns stash recursion miss read (`ErrSharedClassChangeUnstamped`
+    for a miss count, a read error or no reader) runs after the census reply,
+    so no publish was sent; it is returned through the same ACTIVE-route check,
+    so on a route still ACTIVE it too wraps `ErrSharedRevisionNotCommitted`
+    rather than reading as an unknown outcome that stays pending until restart.
   - Eligibility: `BindingSession.ClassChangeEligibility` runs the same
     census on the binding's published route and returns it, its verdict
     and the route's last class-change refusal (`ErrSharedClassChangeTainted`

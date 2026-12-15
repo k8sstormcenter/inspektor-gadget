@@ -714,22 +714,33 @@ func TestSharedClassChangeCensusDecode(t *testing.T) {
 // no Audit -> Strict, never the restart-required refusal. The census
 // itself is clean, so only the miss check refuses.
 func TestSharedClassChangeStashRecursionMissesUnknown(t *testing.T) {
-	for name, reader := range map[string]func() (uint64, error){
-		"miss":       func() (uint64, error) { return 1, nil },
-		"unreadable": func() (uint64, error) { return 0, errors.New("EPERM") },
-		"no reader":  nil,
+	for name, tc := range map[string]struct {
+		reader  func() (uint64, error)
+		stamped bool
+	}{
+		"miss":       {func() (uint64, error) { return 1, nil }, true},
+		"unreadable": {func() (uint64, error) { return 0, errors.New("EPERM") }, true},
+		"no reader":  {nil, true},
+		"unstamped":  {func() (uint64, error) { return 0, nil }, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSharedCommanderFixture(t)
 			k := installSharedClassChangeKernel(t, f, sharedClassAudit)
-			k.census = SharedClassChangeCensus{Stamped: true, TaintSequence: 9, Iterated: 4}
-			f.cmd.k3Misses = reader
+			k.census = SharedClassChangeCensus{Stamped: tc.stamped, TaintSequence: 9, Iterated: 4}
+			f.cmd.k3Misses = tc.reader
 			_, err := f.cmd.classChangeEligibility(t.Context(), 0, 100)
 			_, perr := f.cmd.revise(t.Context(), 0, 100, sharedClassChangeTestPolicy(t, sharedClassStrict, 1, true))
 			for _, err := range []error{err, perr} {
 				if !errors.Is(err, ErrSharedClassChangeUnstamped) || errors.Is(err, ErrSharedClassChangeTainted) {
 					t.Fatalf("%s: %v, want ErrSharedClassChangeUnstamped only", name, err)
 				}
+			}
+			// The miss read runs after the census reply, so the revise sent no
+			// publish and the ACTIVE Audit route is still in force: the revision
+			// error must prove not-committed, not an unknown outcome that stays
+			// pending until restart. (Eligibility is advisory, not a revision.)
+			if !errors.Is(perr, ErrSharedRevisionNotCommitted) || errors.Is(perr, errSharedPublishUnknown) {
+				t.Fatalf("%s: revise %v, want ErrSharedRevisionNotCommitted", name, perr)
 			}
 		})
 	}
