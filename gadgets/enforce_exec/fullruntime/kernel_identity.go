@@ -38,11 +38,10 @@ const (
 	KernelCheckMinRelease = "min-release"
 	// KernelCheckTraceTarget: the kernel BTF has no traceable function
 	// the product's fentry/fexit programs attach to (mntns_install, the
-	// K3 setns target; css_set_move_task, the K3 cgroup leave), or not
-	// with the expected prototype. Without it the product object does not
+	// K3 setns target), or not with the expected prototype. Without it the product object does not
 	// load, so the exec product gate refuses up front. Only that gate runs
 	// the check (admitExecKernel), never AdmitKernel: the other sections
-	// attach to neither.
+	// do not attach to it.
 	KernelCheckTraceTarget = "trace-target"
 )
 

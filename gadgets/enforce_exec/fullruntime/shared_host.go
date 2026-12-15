@@ -201,17 +201,15 @@ type sharedLiveCandidate struct {
 }
 
 // sharedCandidateAttachSet is the pinned steady-state trampoline attach set
-// of the shared candidate, D1 (LSM-only prototype): 18 links, 15 BPF LSM
-// hooks and 3 fentry/fexit: task_free 2 (the product release and the exec capsule's death
+// of the shared candidate, D1 (LSM-only prototype): 17 links, 15 BPF LSM
+// hooks and 2 fentry/fexit: task_free 2 (the product release and the exec capsule's death
 // retire), task_alloc 1, bprm_creds_for_exec 1 (the exec frame's begin),
 // bprm_check_security 1, bprm_committed_creds 1, the 7 root barrier
 // programs (gadgets/common/root_barrier.h; its task_alloc body runs inline in
 // the task_alloc source program) and the 2 programs of the executable-mapping
 // gate (full/shared_exec_map.h): mmap_file 1, file_mprotect 1; and, product
 // objects, the fentry and fexit of mntns_install (the setns target stash the
-// root barrier reads, K3; nativeattach.Rank orders them before the barrier)
-// and the fentry of css_set_move_task (a task leaving an Audit route's
-// cgroup, K3).
+// root barrier reads, K3; nativeattach.Rank orders them before the barrier).
 // Every other program of the image must be disabled by its packaged
 // metadata.
 var sharedCandidateAttachSet = map[string]string{
@@ -236,8 +234,6 @@ var sharedCandidateAttachSet = map[string]string{
 	// The root barrier's setns target (README, "Root barrier").
 	"real_owner_mntns_enter": "mntns_install",
 	"real_owner_mntns_exit":  "mntns_install",
-	// K3: a task that leaves an Audit route's cgroup.
-	sharedCgroupLeaveProgram: "css_set_move_task",
 }
 
 // sharedCandidateProbeSet is the pinned non-trampoline part of the steady
@@ -1174,7 +1170,7 @@ func (n *NodeEnforcer) ReleaseAfterDetach() error {
 }
 
 // startLiveCandidate borrows exactly the pinned attach set's native receipts
-// (18 trampoline links, task_free 2, plus the 5 pinned raw_tp/tp_btf links).
+// (17 trampoline links, task_free 2, plus the 5 pinned raw_tp/tp_btf links).
 // The eBPF operator published them only after the whole transaction attached;
 // their Check is the operator's nativeReadinessCheck (link present by ID,
 // same program). It then starts the product reaper over the borrowed

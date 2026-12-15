@@ -168,8 +168,6 @@ var (
 		// The root barrier's setns target stash (product objects).
 		"real_owner_mntns_enter": "mntns_install",
 		"real_owner_mntns_exit":  "mntns_install",
-		// K3: a task that leaves an Audit route's cgroup.
-		"real_owner_cgroup_leave": "css_set_move_task",
 	}
 	candidateAttachPerHook = map[string]int{
 		"bpf_lsm_task_free": 2, "bpf_lsm_task_alloc": 1,
@@ -178,7 +176,7 @@ var (
 		"bpf_lsm_path_chroot":          1, "bpf_lsm_sb_pivotroot": 1, "bpf_lsm_userns_create": 1,
 		"bpf_lsm_capable": 1, "bpf_lsm_sb_mount": 1, "bpf_lsm_move_mount": 1,
 		"bpf_lsm_sb_umount": 1, "bpf_lsm_mmap_file": 1, "bpf_lsm_file_mprotect": 1,
-		"mntns_install": 2, "css_set_move_task": 1,
+		"mntns_install": 2,
 	}
 )
 

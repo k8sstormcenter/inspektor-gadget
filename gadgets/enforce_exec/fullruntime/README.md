@@ -225,9 +225,8 @@ lowercase-hex vmlinux BTF sha256, a non-empty release, a lowercase-hex GNU
 build-id). On arm64 the release must also be 6.0 or newer (check
 `min-release`): arm64 BPF trampolines, which BPF LSM needs, start at 6.0.
 The kernel BTF must have `int mntns_install(struct nsset *, struct
-ns_common *)` and `void css_set_move_task(struct task_struct *, struct
-css_set *, struct css_set *, bool)`, the targets of the K3 fentry and fexit
-programs (check `trace-target`; exec product only, `AdmitKernel` does not
+ns_common *)`, the target of the K3 setns stash's fentry and fexit
+(check `trace-target`; exec product only, `AdmitKernel` does not
 run it). Anything else is refused. No kernel build list takes part in the
 admission: the node reads the identity of every kernel (the BTF sha256 of
 `/sys/kernel/btf/vmlinux`, the GNU build-id from `/sys/kernel/notes` and the
@@ -683,9 +682,8 @@ with type 0), `mount`, `move_mount`, `umount` and the new mount API.
   per exact cgroup, like the exec verdict
   ([Scope, runtime helpers and operator consent](#scope-runtime-helpers-and-operator-consent)).
 - **Programs.** Seven `rb_*` programs are in the pinned attach set
-  (`sharedCandidateAttachSet`, 18 trampoline links in all, with the
-  `mntns_install` fentry and fexit of the K3 setns target and the
-  `css_set_move_task` fentry of the K3 cgroup leave). The barrier's
+  (`sharedCandidateAttachSet`, 17 trampoline links in all, with the
+  `mntns_install` fentry and fexit of the K3 setns target). The barrier's
   `task_alloc` body runs inline in `opaque_real_owner_child_source_candidate`,
   right after the previous verdict check and before the birth claim: a
   denied clone takes no birth claim, TASK or WORK (only the D1 witness mark,
@@ -705,8 +703,8 @@ with type 0), `mount`, `move_mount`, `umount` and the new mount API.
   (the thread shares its fs), and requires both programs' run counts to
   grow (`proveSharedMntnsStash`). The product kernel gate refuses a kernel
   whose BTF has no `int mntns_install(struct nsset *, struct ns_common *)`
-  or no `css_set_move_task` (`KernelCheckTraceTarget`): the product object
-  cannot load there, and the gate says why before any load. `mntns_install` is the install operation of
+  (`KernelCheckTraceTarget`): the product object cannot load there, and the
+  gate says why before any load. It is the install operation of
   `mntns_operations` (address-taken), present on AL2023 6.1, 6.12 and 6.18
   for x86_64 and aarch64. After start,
   each `rb_*` link is an attach receipt, checked on every `Ready`, and the
@@ -1367,7 +1365,7 @@ User-approved G025 capacity thresholds:
       An untracked task (a runtime exec entry such as `kubectl exec`:
       runc's stages and the command they start) never gains a TASK, and
       neither does any task it forks, so the census counts all of them
-      while they live. Its unevaluated births and its root barrier setns
+      while they are in the route's cgroup. Its unevaluated births and its root barrier setns
       into the container's own mount namespace therefore move the
       sequence, not sticky: a fork's parent is in the cgroup until
       `cgroup_post_fork` links the child, and joining the namespace the
@@ -1397,9 +1395,8 @@ User-approved G025 capacity thresholds:
         a `preempt=` boot option makes this possible there). A skipped fexit
         can leave a stash, and a skipped fentry can let a later setns read
         it. The kernel counts each skip in the program's
-        `recursion_misses`. The census reads the counts of both programs and
-        of `real_owner_cgroup_leave` after its reply
-        (`sharedK3RecursionMisses`, from the attach receipts) and any
+        `recursion_misses`. The census reads both programs' counts after
+        its reply (`sharedMntnsRecursionMisses`, from the attach receipts) and any
         miss, or a count it cannot read, is `ErrSharedClassChangeUnstamped`
         (history unknown, switch refused). The counts only grow, so this
         lasts until the node restarts. A skip precedes the capable check it
@@ -1428,35 +1425,23 @@ User-approved G025 capacity thresholds:
       namespace clone, chroot, pivot_root, a new user namespace) and every
       event of a tracked task stays sticky. `TestK3ExitTable` pins each row's code and checks that this
       table names it.
-      The census walks the route's exact cgroup, so a task that leaves it
-      would take its Audit history out of sight. `real_owner_cgroup_leave`
-      (fentry of `css_set_move_task`, the one function where the kernel
-      changes a task's cgroup) makes the route sticky when a task, tracked
-      or not, leaves the cgroup of an Audit route for any other (a child, a
-      sibling, the parent; thread by thread; coming back changes nothing),
-      or is born outside it (`clone3` with `CLONE_INTO_CGROUP`). It runs
-      under `css_set_lock` before the task is linked to its new cgroup, and
-      each step of the census walk takes that lock: a walk that misses the
-      task ends after the bump, so the commit, which re-reads sticky under
-      the route lock, refuses. A task that enters the cgroup moves nothing.
       Known limits:
-      - `css_set_move_task` is static. The BTF of AL2023 6.1, 6.12 and 6.18
-        (x86_64 and aarch64) has it, and the attached tests prove that the
-        fork and the migration call sites reach it on 6.12 and 6.18 x86_64.
-        On any other kernel the start canary proves only that the program
-        runs at a fork or an exit;
-      - a container that moves its own tasks into sub-cgroups under Audit
-        (systemd, a nested container runtime) stays Audit until it restarts;
-      - a task that was outside the route's cgroup before Audit, or left it
-        under Strict, is outside the route's scope (exact cgroup), as it is
-        with no switch: Strict does not judge it, before or after;
+      - the census counts the tasks in the route's exact cgroup. A task that
+        left it under Audit, or was born outside it (`clone3` with
+        `CLONE_INTO_CGROUP`), is not counted, as it is not enforced under
+        Strict (gap 5, migration relabel): with no other history the switch
+        commits while that task still runs whatever Audit let it run. For an
+        exec entry's task that moves to a child or sibling cgroup or is born
+        in one, this is new: while its root barrier setns was sticky
+        history, the switch was refused
+        (`TestSharedNodeClassChangeCgroupLeaveLimitAttached`);
       - only runtimes that join the mount namespace by a setns of exactly
         `CLONE_NEWNS` (runc) keep sticky 0 on an exec. crun joins through
         one setns that names every namespace, then, if that fails, through
         setns calls with nstype 0: both are sticky, so an exec by crun into
         an Audit container refuses Audit → Strict until it restarts;
-      - a recursion miss of `real_owner_mntns_enter`, `real_owner_mntns_exit`
-        or `real_owner_cgroup_leave` refuses Audit → Strict for every
+      - a recursion miss of `real_owner_mntns_enter` or
+        `real_owner_mntns_exit` refuses Audit → Strict for every
         container of the node until the agent restarts. With `preempt=full`
         or `voluntary` a workload can cause it (a loop of setns into its own
         mount namespace). Enforcement is not affected; the node reports it
@@ -1481,7 +1466,6 @@ User-approved G025 capacity thresholds:
       | `fork: source refusal` | birth admission fault, terminal fault, ENTRY, failed prepare, failed birth receipt or park | birth |
       | `fork: missing target` | the source's tail call missed | birth |
       | `fork: target failure` | the target constructed no TASK | birth |
-      | `cgroup leave` | the task is out of the census's cgroup, with what it ran under Audit | sticky (`real_owner_cgroup_leave`) |
       | `root barrier` | chroot, pivot_root, user namespace, namespace clone, unshare or setns, mount operations | sticky where the class is read (`real_owner_root_barrier_coverage`), the sequence for a setns by an untracked task into the route's own mount namespace (`se_k3_setns_own_locked`); a Strict route is covered and denies |
       | `mapping gate` | an executable mapping the gate denies | `em_k3_would_deny`: re-check, sticky; a Strict re-check denies (`se_k3_refuse_class`); a final pass never judges again (the Audit class decides), and both hook exits clamp a positive value to 0, because AL2023 6.12's verifier refuses an LSM exit of 1 that 6.18 proves unreachable |
 
@@ -1563,16 +1547,19 @@ User-approved G025 capacity thresholds:
     counts the route again, refuses if it is no longer eligible (a task
     moved into the cgroup is unreadable or untracked), and sends the new
     token. Known limit: a task that moves into the cgroup between the last
-    census and the commit is not caught. An entry moves neither the
-    taint sequence nor sticky (`real_owner_cgroup_leave` records only a
-    task that leaves), so the commit's token still matches. The window is one census and one
+    census and the commit is not caught. A migration moves neither the
+    taint sequence nor sticky (no K3 event fires on a cgroup attach), so
+    the commit's token still matches. The window is one census and one
     publish command long: `Publish` counts the route a last time after
     staging and encoding, right before each publish (the first census, before
     staging, is only a pre-check). A task that moves in during the window is
     in the same position as one that moves in right after the commit, which
     Strict allows and judges from then on (an untracked task fails closed;
     its history happened in another container, not under this route's
-    Audit).
+    Audit). A cgroup-attach trace was assessed and not built: it fires after
+    the move (so it does not close the window), `clone3` with
+    `CLONE_INTO_CGROUP` bypasses it, and it costs a global lock and path
+    formatting on every migration on the node.
   - Published route: after a class change the route keeps its slot,
     scope and incarnation and carries the new class
     (`checkPublishedRoute`).
@@ -2344,7 +2331,10 @@ moved out of a Strict binding's cgroup into an unrouted cgroup is not
 enforced there: admission follows the current cgroup and the migration is not
 relabelled. Every published Strict binding reports
 `SharedBindingStatus.MigrationOutUnenforced` until the gap is closed. The
-label is a status, never a `Fault`. Admission's refusal of privileged and
+label is a status, never a `Fault`. The live mode switch has the same scope:
+a task that left an Audit route's cgroup is not counted by the class-change
+census, so Audit → Strict can commit while it runs (K3, "Known limits").
+Admission's refusal of privileged and
 cgroup-writable pods (U3) narrows who can migrate.
 
 **Gap 6, reload class (accepted).** A route's execution class is frozen at

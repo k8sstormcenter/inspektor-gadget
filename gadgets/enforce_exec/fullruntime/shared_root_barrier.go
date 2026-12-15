@@ -5,9 +5,7 @@ package fullruntime
 
 import (
 	"fmt"
-	"maps"
 	"runtime"
-	"slices"
 
 	"github.com/cilium/ebpf"
 	"golang.org/x/sys/unix"
@@ -125,40 +123,29 @@ var sharedMntnsPrograms = map[string]bool{
 	"real_owner_mntns_exit":  true,
 }
 
-// sharedCgroupLeaveProgram is the K3 fentry of css_set_move_task: a task
-// that leaves an Audit route's cgroup is sticky. It runs at every fork, so
-// the attach canary proves it.
-const sharedCgroupLeaveProgram = "real_owner_cgroup_leave"
-
-// sharedK3TracingPrograms are the TRACING programs K3 relies on.
-func sharedK3TracingPrograms() []string {
-	return append(slices.Sorted(maps.Keys(sharedMntnsPrograms)), sharedCgroupLeaveProgram)
-}
-
-// sharedK3RecursionMisses sums the kernel recursion misses
-// (bpf_prog_info.recursion_misses) of sharedK3TracingPrograms. A fentry or
-// fexit is a TRACING program: the trampoline skips it, with no fault, when
-// it is re-entered on the same CPU (a task preempted inside it under
-// preempt=full or voluntary). A skipped mntns_install fexit can leave a
-// stash that a later setns with a skipped fentry reads, and a skipped
-// cgroup leave records nothing, so the census counts any miss as unknown
-// history (ErrSharedClassChangeUnstamped). Misses only grow for the
-// programs' lifetime: the refusal lasts until the node restarts.
-func sharedK3RecursionMisses(programs []ebpf.ProgramID) func() (uint64, error) {
+// sharedMntnsRecursionMisses sums the kernel recursion misses
+// (bpf_prog_info.recursion_misses) of the stash programs. A fentry or fexit
+// is a TRACING program: the trampoline skips it, with no fault in the stash,
+// when it is re-entered on the same CPU (a task preempted inside it under
+// preempt=full or voluntary). A skipped fexit can leave a stash that a
+// later setns with a skipped fentry reads, so the census counts any miss
+// as unknown history (ErrSharedClassChangeUnstamped). Misses only grow for
+// the programs' lifetime: the refusal lasts until the node restarts.
+func sharedMntnsRecursionMisses(programs []ebpf.ProgramID) func() (uint64, error) {
 	return func() (uint64, error) {
-		if want := len(sharedK3TracingPrograms()); len(programs) != want {
-			return 0, fmt.Errorf("K3 tracing programs: %d of %d attach receipts", len(programs), want)
+		if len(programs) != len(sharedMntnsPrograms) {
+			return 0, fmt.Errorf("setns target stash: %d of %d attach receipts", len(programs), len(sharedMntnsPrograms))
 		}
 		var total uint64
 		for _, id := range programs {
 			p, err := ebpf.NewProgramFromID(id)
 			if err != nil {
-				return 0, fmt.Errorf("K3 tracing program %d: %w", id, err)
+				return 0, fmt.Errorf("setns target stash: program %d: %w", id, err)
 			}
 			st, err := p.Stats()
 			p.Close()
 			if err != nil {
-				return 0, fmt.Errorf("K3 tracing programs: recursion misses: %w", err)
+				return 0, fmt.Errorf("setns target stash: recursion misses: %w", err)
 			}
 			total += st.RecursionMisses
 		}

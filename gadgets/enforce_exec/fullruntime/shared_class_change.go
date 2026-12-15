@@ -80,8 +80,8 @@ var ErrSharedClassChangeTainted = errors.New("class change from Audit to Strict 
 
 // ErrSharedClassChangeUnstamped means the route's K3 history is unknown, not
 // tainted: the census read a K3 cell that does not belong to the route's
-// incarnation, or a K3 tracing program lost a call (a kernel recursion
-// miss, sharedK3RecursionMisses, or misses that
+// incarnation, or the setns target stash lost a call (a kernel recursion
+// miss of its fentry or fexit, sharedMntnsRecursionMisses, or misses that
 // cannot be read). It does not wrap ErrSharedClassChangeTainted (no restart
 // wording) and nothing is committed. The product census never returns it:
 // the first publication stamps the cell under the route lock in the same
@@ -318,14 +318,14 @@ func (c *productCommander) census(ctx context.Context, slot uint32, cgroup uint6
 	// misread up to the reply (a read before the command would miss the
 	// ones during it).
 	if c.k3Misses == nil {
-		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: no K3 recursion-miss reader: %w", slot, ErrSharedClassChangeUnstamped)
+		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: no setns stash recursion reader: %w", slot, ErrSharedClassChangeUnstamped)
 	}
 	misses, rerr := c.k3Misses()
 	if rerr != nil {
-		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: K3 recursion misses: %w: %w", slot, rerr, ErrSharedClassChangeUnstamped)
+		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: setns stash recursion misses: %w: %w", slot, rerr, ErrSharedClassChangeUnstamped)
 	}
 	if misses != 0 {
-		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: K3 recursion misses %d: %w", slot, misses, ErrSharedClassChangeUnstamped)
+		return SharedClassChangeCensus{}, fmt.Errorf("census: route slot %d: setns stash recursion misses %d: %w", slot, misses, ErrSharedClassChangeUnstamped)
 	}
 	return census, err
 }

@@ -179,7 +179,6 @@ var sharedProductManifestPrograms = []string{
 	"real_owner_capsule_begin",
 	"real_owner_capsule_free",
 	"real_owner_capsule_terminal",
-	"real_owner_cgroup_leave",
 	"real_owner_mntns_enter",
 	"real_owner_mntns_exit",
 	"se_command",
