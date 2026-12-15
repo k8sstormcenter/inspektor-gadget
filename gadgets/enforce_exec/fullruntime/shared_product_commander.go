@@ -56,19 +56,19 @@ type productCommander struct {
 	random                      func() (uint64, error)
 
 	// slotLocks holds one lock per slot (slotLock).
-	slotLocks sync.Map // uint32 -> chan struct{}
+	slotLocks sync.Map // uint32 -> sharedCtxLock
 
-	// stageMu serializes object selection and staging: two concurrent first
+	// stageLock serializes object selection and staging: two concurrent first
 	// publications never pick the same FREE object.
-	stageMu sync.Mutex
-	mu      sync.Mutex
-	slots   map[uint32]*productSlot
-	used    map[uint32]bool // object indexes held (staged, published or awaiting release)
+	stageLock sharedCtxLock
+	mu        sync.Mutex
+	slots     map[uint32]*productSlot
+	used      map[uint32]bool // object indexes held (staged, published or awaiting release)
 	// orphans are objects of failed publications whose release failed; each
 	// stage retries them first, so a release failure never leaks c.used.
 	orphans []uint32
 	// staging holds the objects a publication or revision staged whose
-	// outcome is not recorded yet (stageMu is released before the publish):
+	// outcome is not recorded yet (stageLock is released before the publish):
 	// once recorded, a revision's previous object becomes stale and a failed
 	// publication's object is released, so a stage that finds no FREE object
 	// while any is in flight refuses retryably, never terminally (review M1).
@@ -110,32 +110,55 @@ type productCommander struct {
 	roots sharedBytesMap
 }
 
-// slotLock is the slot's single-writer lock (a send takes it, a receive
-// frees it): publishFirst, revise, recycle and the retry of a faulted image
-// discard hold it across all they do, so one slot's image set is never
-// changed by two of them at once.
+// sharedCtxLock is a mutex whose wait ends with a context: a send takes it,
+// a receive frees it.
+type sharedCtxLock chan struct{}
+
+func newSharedCtxLock() sharedCtxLock { return make(sharedCtxLock, 1) }
+
+// lock waits for l until ctx ends.
+func (l sharedCtxLock) lock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l sharedCtxLock) tryLock() bool {
+	select {
+	case l <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l sharedCtxLock) unlock() { <-l }
+
+// slotLock is the slot's single-writer lock: publishFirst, revise, recycle
+// and the retry of a faulted image discard hold it across all they do, so
+// one slot's image set is never changed by two of them at once.
 //
-// Lock order: the slot's lock, then stageMu, then c.mu or the image index's
-// mu, never the reverse. No operation takes two slots' locks.
-func (c *productCommander) slotLock(slot uint32) chan struct{} {
-	l, _ := c.slotLocks.LoadOrStore(slot, make(chan struct{}, 1))
-	return l.(chan struct{})
+// Lock order: the slot's lock, then stageLock, then c.mu or the image
+// index's mu, never the reverse. No operation takes two slots' locks.
+func (c *productCommander) slotLock(slot uint32) sharedCtxLock {
+	l, _ := c.slotLocks.LoadOrStore(slot, newSharedCtxLock())
+	return l.(sharedCtxLock)
 }
 
 // lockSlot waits for the slot's lock until ctx ends; the caller then sends
 // no command. The returned func frees the lock.
 func (c *productCommander) lockSlot(ctx context.Context, slot uint32) (func(), error) {
-	err := ctx.Err()
-	if err == nil {
-		l := c.slotLock(slot)
-		select {
-		case l <- struct{}{}:
-			return func() { <-l }, nil
-		case <-ctx.Done():
-			err = ctx.Err()
-		}
+	l := c.slotLock(slot)
+	if err := l.lock(ctx); err != nil {
+		return nil, fmt.Errorf("slot %d: waiting for its lock: %w", slot, err)
 	}
-	return nil, fmt.Errorf("slot %d: waiting for its lock: %w", slot, err)
+	return l.unlock, nil
 }
 
 // retryImages retries the discard of every faulted image set once, each
@@ -149,12 +172,9 @@ func (c *productCommander) retryImages(ctx context.Context) {
 		return
 	}
 	for _, slot := range c.image.faults() {
-		l := c.slotLock(slot)
-		select {
-		case l <- struct{}{}:
+		if l := c.slotLock(slot); l.tryLock() {
 			c.image.retryFault(ctx, slot)
-			<-l
-		default:
+			l.unlock()
 		}
 	}
 }
@@ -198,7 +218,7 @@ const sharedProductInvariant = ^uint32(0)
 // the route back again, or its recycle releases it.
 var errSharedPublishUnknown = errors.New("publication outcome unknown")
 
-// ErrSharedRevisionNotCommitted wraps a revision's error exactly when the
+// ErrSharedRevisionNotCommitted in a revision's error proves that the
 // slot's previous route is still in force, at the previous generation, and
 // the staged object (if any) was released, or orphaned (still held) when
 // its release failed and retried by each later stage: the route read back
@@ -206,9 +226,14 @@ var errSharedPublishUnknown = errors.New("publication outcome unknown")
 // kernel did not commit it; or the publish never reached the kernel; or a class-change
 // census failed (transport, context, code or reply) on a route it had read
 // ACTIVE for the binding's cgroup, read again unchanged after the failure,
-// with the admin thread still running. A census that finds the route free,
-// another cgroup's or not ACTIVE (ErrSharedRouteFree,
-// ErrSharedRetryableRefusal) is returned without it.
+// with the admin thread still running.
+//
+// It is sufficient, not necessary: an error without it is "not proven",
+// never "committed". Other refusals that committed nothing come without it:
+// a wait for the slot or stage lock that ended, a failed or refused stage, a
+// drain or wait that ended after RETRY or BUSY, a census that finds the
+// route free, another cgroup's or not ACTIVE (ErrSharedRouteFree,
+// ErrSharedRetryableRefusal). An unknown outcome is ErrSharedPublishUnknown.
 var ErrSharedRevisionNotCommitted = errors.New("revision not committed")
 
 // sharedCensusRevisionError is a revision's class-change census error:
@@ -255,7 +280,7 @@ func newProductCommander(control *sharedProductControl, routes, objects, adoptSt
 	return &productCommander{
 		control: control, routes: routes, objects: objects, adoptState: adoptState, profile: profile,
 		random: sharedRandomIdentity, slots: map[uint32]*productSlot{}, used: map[uint32]bool{},
-		staging: map[uint32]bool{}, starvedSince: map[uint32]time.Time{}, revisionStatus: map[uint32]*SharedRevisionStatus{}, unconfirmed: map[uint32]bool{},
+		stageLock: newSharedCtxLock(), staging: map[uint32]bool{}, starvedSince: map[uint32]time.Time{}, revisionStatus: map[uint32]*SharedRevisionStatus{}, unconfirmed: map[uint32]bool{},
 	}
 }
 
@@ -383,8 +408,12 @@ func (c *productCommander) object(index uint32) (sharedObjectState, error) {
 // the object. A staged object stays in flight (c.staging) until the caller
 // settles it after recording the publication's outcome.
 func (c *productCommander) stage(ctx context.Context, policy sharedCompiledPolicy) (uint32, uint64, error) {
-	c.stageMu.Lock()
-	defer c.stageMu.Unlock()
+	// Held during another stage's bounded cleanup too: wait only while ctx
+	// lasts.
+	if err := c.stageLock.lock(ctx); err != nil {
+		return 0, 0, fmt.Errorf("stage: waiting for another stage: %w", err)
+	}
+	defer c.stageLock.unlock()
 	c.retryOrphans(ctx)
 	c.retryStale(ctx)
 	admission, err := c.profile.Validate()
@@ -437,6 +466,7 @@ func (c *productCommander) stage(ctx context.Context, policy sharedCompiledPolic
 		return sharedProductCodeError("stage", code, err)
 	}
 	if code, err := c.control.run(ctx, "opaque_real_policy_stage", sharedProductStageBody(sharedStageBegin, chosen, 0, cells, 0, state.Generation, attempt, nil)); err != nil || code != sharedProductOK {
+		beginErr := sharedProductCodeError("stage", code, err)
 		if err != nil {
 			// The kernel may have run BEGIN (a joined call whose ctx
 			// ended): hold the object and release it, which aborts it if
@@ -444,9 +474,9 @@ func (c *productCommander) stage(ctx context.Context, policy sharedCompiledPolic
 			c.mu.Lock()
 			c.used[chosen] = true
 			c.mu.Unlock()
-			c.discard(context.WithoutCancel(ctx), chosen)
+			beginErr = joinIfErr(beginErr, c.discard(context.WithoutCancel(ctx), chosen))
 		}
-		return 0, 0, sharedProductCodeError("stage", code, err)
+		return 0, 0, beginErr
 	}
 	c.mu.Lock()
 	c.used[chosen] = true // held from BEGIN: a failed stage releases it below
@@ -462,10 +492,8 @@ func (c *productCommander) stage(ctx context.Context, policy sharedCompiledPolic
 	if stageErr != nil {
 		// Not ctx: a stage that failed because ctx ended must still free its
 		// object. discard goes by the object's phase (a FINALIZE that ran
-		// left it READY) and orphans it on a failure, which is not part of
-		// the stage's error.
-		c.discard(context.WithoutCancel(ctx), chosen)
-		return 0, 0, fmt.Errorf("stage object %d: %w", chosen, stageErr)
+		// left it READY) and orphans it on a failure, which the error names.
+		return 0, 0, fmt.Errorf("stage object %d: %w", chosen, joinIfErr(stageErr, c.discard(context.WithoutCancel(ctx), chosen)))
 	}
 	c.mu.Lock()
 	c.staging[chosen] = true
@@ -530,20 +558,31 @@ func joinIfErr(err, cleanup error) error {
 }
 
 // discard releases the object of a failed publication; one whose release
-// fails is kept as an orphan (still held) and retried by the next stage.
+// fails is kept as an orphan (still held, counted in PolicyObjectsOrphaned)
+// and retried by the next stage; the failure is returned.
 // Every call is bounded by sharedTeardownTimeout: callers pass the
 // WithoutCancel context of an operation whose own context may have ended.
-func (c *productCommander) discard(ctx context.Context, object uint32) {
+func (c *productCommander) discard(ctx context.Context, object uint32) error {
 	ctx, cancel := context.WithTimeout(ctx, sharedTeardownTimeout)
 	defer cancel()
-	if !c.release(ctx, object) {
+	err := c.release(ctx, object)
+	if err != nil {
 		c.mu.Lock()
 		c.orphans = append(c.orphans, object)
 		c.mu.Unlock()
+		return fmt.Errorf("object %d stays held until a later stage releases it: %w", object, err)
 	}
+	return nil
 }
 
-// retryOrphans retries the release of every orphaned object (stageMu held).
+// orphaned is the number of orphaned objects (sharedOrphanReporter).
+func (c *productCommander) orphaned() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.orphans)
+}
+
+// retryOrphans retries the release of every orphaned object (stageLock held).
 func (c *productCommander) retryOrphans(ctx context.Context) {
 	c.mu.Lock()
 	orphans := c.orphans
@@ -555,7 +594,7 @@ func (c *productCommander) retryOrphans(ctx context.Context) {
 }
 
 // retryStale retries the release of every published slot's retired objects
-// (stageMu held), so a retryable stage refusal makes progress once their
+// (stageLock held), so a retryable stage refusal makes progress once their
 // pins drain, without waiting for that slot's next revision.
 func (c *productCommander) retryStale(ctx context.Context) {
 	c.mu.Lock()
@@ -574,37 +613,36 @@ func (c *productCommander) retryStale(ctx context.Context) {
 // release retires and reclaims an object no record pins any more; an object
 // still pinned stays held and is retried by the slot's next recycle. A
 // LOADING object (an abort that failed) is aborted first.
-func (c *productCommander) release(ctx context.Context, object uint32) bool {
+func (c *productCommander) release(ctx context.Context, object uint32) error {
 	state, err := c.object(object)
 	if err != nil {
-		return false
+		return err
 	}
-	op := func(op uint32, attempt uint64) bool {
+	op := func(name string, op uint32, attempt uint64) error {
 		code, err := c.control.run(ctx, "opaque_real_policy_stage", sharedProductStageBody(op, object, 0, 0, 0, state.Generation, attempt, nil))
-		return err == nil && code == sharedProductOK
+		return sharedProductCodeError(name, code, err)
 	}
 	switch state.Phase {
 	case sharedObjectFree:
 	case sharedObjectLoading:
 		// RECLAIM refuses a LOADING object: ABORT frees it, with the
 		// generation and attempt its BEGIN set.
-		if !op(sharedStageAbort, state.Attempt) {
-			return false
-		}
+		err = op("abort", sharedStageAbort, state.Attempt)
 	case sharedObjectReady:
-		if !op(sharedStageRetire, 0) || !op(sharedStageReclaim, 0) {
-			return false
+		if err = op("retire", sharedStageRetire, 0); err == nil {
+			err = op("reclaim", sharedStageReclaim, 0)
 		}
 	default: // RETIRING
-		if !op(sharedStageReclaim, 0) {
-			return false
-		}
+		err = op("reclaim", sharedStageReclaim, 0)
+	}
+	if err != nil {
+		return err
 	}
 	c.mu.Lock()
 	delete(c.used, object)
 	c.releases++
 	c.mu.Unlock()
-	return true
+	return nil
 }
 
 func (c *productCommander) compiled(policy SharedBindingPolicy) (sharedCompiledPolicy, error) {
@@ -1165,7 +1203,7 @@ func (c *productCommander) takeStaleLocked(record *productSlot) []uint32 {
 
 func (c *productCommander) releaseTaken(ctx context.Context, slot uint32, record *productSlot, stale []uint32) {
 	for _, object := range stale {
-		released := c.release(ctx, object)
+		released := c.release(ctx, object) == nil
 		c.mu.Lock()
 		switch {
 		case released:

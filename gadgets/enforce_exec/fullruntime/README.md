@@ -1735,8 +1735,12 @@ program returned stands even when the caller's context ended while it ran:
 the code decides, as for a reply in time. A publish that never reached the
 kernel (the admin thread did not accept it, or skipped it because the
 context had ended) is not committed: its staged object is released, and a
-revision's error wraps `ErrSharedRevisionNotCommitted`. Otherwise the
-read-back decides:
+revision's error wraps `ErrSharedRevisionNotCommitted`. That error is
+sufficient, not necessary: it proves the previous route is still in force,
+but its absence only means "not proven". A revision whose wait for the slot
+or for another stage ended, whose stage failed or was refused, or whose drain
+or wait ended after `RETRY` or `BUSY` committed nothing either, and returns
+without it. In every other case the read-back decides:
 
 - **Committed**: the route is ACTIVE with this node's scope and cgroup, at
   generation expected+1, and the ACTIVE record's ticket names the staged
@@ -1793,7 +1797,9 @@ and one whose FINALIZE ran before the context ended is READY, which ABORT
 refuses, so it is retired and reclaimed. A BEGIN the kernel refused leaves
 the object FREE, and nothing is held. A cleanup that fails never changes
 what a stage's or a publication's error is (`errors.Is`): it is added as
-text at most, so it cannot make a terminal error retryable. The image index does the same for its BEGIN: the
+text at most, so it cannot make a terminal error retryable. Stages run one
+at a time, a failed one's cleanup included; a stage waits for another one
+only until its own context ends. The image index does the same for its BEGIN: the
 set is tracked by its scope from BEGIN on, so a BEGIN whose call failed
 after the kernel ran it is found and discarded at once. Every discard of
 a failed build or publication (BEGIN, the ledger reservation, the keys,
@@ -1822,7 +1828,10 @@ operation on that slot waits for it.
 
 If freeing the object of a failed stage itself fails, it is kept as an orphan and
 each later stage retries its release first: a LOADING orphan is aborted, a
-READY one retired and reclaimed. No policy object stays held for the
+READY one retired and reclaimed. The stage's error names the held object, and
+the counters of `NodeEnforcer.AdoptionReport` carry the number of orphans
+held now (`PolicyObjectsOrphaned`; not Degraded, because an object still
+pinned after a recycle is an orphan too, until its pins drain). No policy object stays held for the
 node's life.
 
 Refused adoptions are reported in three places, until the slot is recycled:

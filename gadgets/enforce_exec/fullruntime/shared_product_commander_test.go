@@ -1331,6 +1331,12 @@ func TestProductCommanderLoadingOrphanReleased(t *testing.T) {
 	k.refuseWrite, k.failAbort = true, true
 	if _, _, err := f.cmd.stage(t.Context(), policy); err == nil {
 		t.Fatal("refused WRITE staged")
+	} else if !strings.Contains(err.Error(), "cleanup: object 0 stays held") {
+		t.Errorf("stage error %q does not name the object its failed abort holds", err)
+	}
+	p := newProductRoutePublisher(f.cmd, nil)
+	if _, counts := p.adoptionReport(); counts["PolicyObjectsOrphaned"] != 1 {
+		t.Errorf("counters %v, want 1 orphaned object", counts)
 	}
 	f.cmd.mu.Lock()
 	orphans := slices.Clone(f.cmd.orphans)
@@ -1344,6 +1350,9 @@ func TestProductCommanderLoadingOrphanReleased(t *testing.T) {
 	object, _, err := f.cmd.stage(t.Context(), policy)
 	if err != nil || object != 0 {
 		t.Fatalf("stage after the orphan: object %d %v, want the freed object 0", object, err)
+	}
+	if _, counts := p.adoptionReport(); counts["PolicyObjectsOrphaned"] != 0 {
+		t.Errorf("counters %v after the release, want no orphaned object", counts)
 	}
 	f.cmd.settle(object)
 	f.cmd.mu.Lock()
@@ -1441,5 +1450,48 @@ func TestProductCommanderReviseCancelledDuringFinalize(t *testing.T) {
 	}
 	if len(f.cmd.used) != 1 || len(f.cmd.orphans) != 0 || len(f.cmd.starvedSince) != 0 {
 		t.Errorf("used %v orphans %v starved %v", f.cmd.used, f.cmd.orphans, f.cmd.starvedSince)
+	}
+}
+
+// TestProductCommanderStageWaitCancelled: a stage waiting for another
+// stage, whose failed object's ABORT hangs, returns when its own ctx ends
+// and stages nothing.
+func TestProductCommanderStageWaitCancelled(t *testing.T) {
+	f := newSharedCommanderFixtureFor(t, sharedFloorProfile())
+	k := installSharedArenaKernel(f)
+	k.refuseWrite = true
+	_, policy := sharedCompiledTestPolicy(t)
+	arena := f.fakes["opaque_real_policy_stage"].respond
+	aborting, release := make(chan struct{}), make(chan struct{})
+	f.fakes["opaque_real_policy_stage"].respond = func(r []byte) uint32 {
+		if binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) == sharedStageAbort {
+			close(aborting)
+			<-release
+		}
+		return arena(r)
+	}
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() { _, _, err := f.cmd.stage(t.Context(), policy); first <- err }()
+	<-aborting
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	go func() { _, _, err := f.cmd.stage(ctx, policy); second <- err }()
+	select {
+	case err := <-second:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("waiting stage: %v, want its deadline", err)
+		}
+		close(release)
+	case <-time.After(2 * time.Second):
+		t.Error("the stage still waits for the other one after its context ended")
+		close(release)
+		<-second
+	}
+	if err := <-first; err == nil {
+		t.Error("refused WRITE staged")
+	}
+	f.assertNoHeldObjects(t)
+	if ops := sharedStageOps(f.fakes["opaque_real_policy_stage"].requests); len(ops) != 3 {
+		t.Errorf("ops %v, want the first stage's BEGIN, WRITE, ABORT only", ops)
 	}
 }
