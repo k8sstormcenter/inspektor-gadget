@@ -366,7 +366,8 @@ type sharedHonestKernel struct {
 	// record; a RETIRING record with holders is never dropped. The route
 	// anchor (generation, scope, se_route_rec) is written to f.routes.
 	holders, retiringHolders map[uint32]uint32
-	generation, scope        map[uint32]uint64
+	generation               map[uint32]uint64
+	scope, cgroup            map[uint32]uint64
 	routes                   *sharedFakeBytesMap
 	// epochCell is each slot's accepted-epoch cell (scope, uid, epoch),
 	// written by the first publication only: a revision with another root
@@ -377,7 +378,7 @@ type sharedHonestKernel struct {
 func installSharedHonestKernel(f *sharedCommanderFixture) *sharedHonestKernel {
 	k := &sharedHonestKernel{
 		pins: map[uint32]int{}, active: map[uint32]uint32{}, retiring: map[uint32][]uint32{},
-		holders: map[uint32]uint32{}, retiringHolders: map[uint32]uint32{}, generation: map[uint32]uint64{}, scope: map[uint32]uint64{},
+		holders: map[uint32]uint32{}, retiringHolders: map[uint32]uint32{}, generation: map[uint32]uint64{}, scope: map[uint32]uint64{}, cgroup: map[uint32]uint64{},
 		routes: f.routes, epochCell: map[uint32][3]uint64{},
 	}
 	le := binary.LittleEndian
@@ -425,7 +426,7 @@ func installSharedHonestKernel(f *sharedCommanderFixture) *sharedHonestKernel {
 		}
 		k.pins[object]++
 		k.active[slot] = object
-		k.scope[slot] = le.Uint64(body[8:])
+		k.cgroup[slot], k.scope[slot] = le.Uint64(body), le.Uint64(body[8:])
 		k.generation[slot]++
 		if revision {
 			k.retiring[slot] = append(k.retiring[slot], old)
@@ -495,9 +496,11 @@ func (k *sharedHonestKernel) encodeLocked(slot uint32) {
 		return
 	}
 	active := uint32((g - 1) % 2)
+	le.PutUint64(raw[8:], k.cgroup[slot])
 	le.PutUint64(raw[16:], k.scope[slot])
 	le.PutUint64(raw[24:], g)
 	le.PutUint32(raw[52:], active)
+	le.PutUint32(raw[60:], sharedRouteActive)
 	le.PutUint32(raw[64:], k.holders[slot]+k.retiringHolders[slot])
 	rec := func(i uint32, generation uint64, holders, phase uint32) {
 		o := 112 + 32*int(i)

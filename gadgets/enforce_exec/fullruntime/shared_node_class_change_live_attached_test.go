@@ -6,6 +6,7 @@
 package fullruntime
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -291,6 +292,46 @@ func TestSharedNodeClassChangeDrainAttached(t *testing.T) {
 	state, err := s.Publish(e.ctx, sharedClassChangePolicy("ccdrain", fullpolicy.Audit))
 	if err != nil || state.Class != sharedClassAudit {
 		t.Fatalf("Strict -> Audit after the exec completed: %+v %v", state, err)
+	}
+}
+
+// TestSharedNodeRevisionContextEndedAttached (SUB-10701): a Strict -> Audit
+// publish whose context ends while the slot lock or the stage lock is held is
+// ErrSharedRevisionNotCommitted, proven by the real route: it is unchanged and
+// still enforces Strict, and the same publish commits once the lock is free.
+func TestSharedNodeRevisionContextEndedAttached(t *testing.T) {
+	e := sharedClassChangeStart(t)
+	init := startSharedPipeInit(t, e.cgroup("ended"), "ig15-g019-m4-ended-init")
+	s := e.bind(init)
+	if _, err := s.Publish(e.ctx, sharedClassChangePolicy("ended", fullpolicy.Enforce)); err != nil {
+		t.Fatalf("publish Strict (adoption): %v", err)
+	}
+	slot := s.Inspect().RouteSlot
+	sharedM4RequireAdopted(t, e.gc, slot)
+	strict := mustRoute(t, e.pub, slot)
+	for _, l := range []struct {
+		name string
+		lock sharedCtxLock
+	}{{"slot lock", e.cmd.slotLock(slot)}, {"stage lock", e.cmd.stageLock}} {
+		if err := l.lock.lock(e.ctx); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(e.ctx, 200*time.Millisecond)
+		_, err := s.Publish(ctx, sharedClassChangePolicy("ended", fullpolicy.Audit))
+		cancel()
+		l.lock.unlock()
+		if !errors.Is(err, ErrSharedRevisionNotCommitted) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s: %v, want ErrSharedRevisionNotCommitted", l.name, err)
+		}
+		if have := mustRoute(t, e.pub, slot); have != strict {
+			t.Errorf("%s: route %+v, want %+v", l.name, have, strict)
+		}
+		if verdict, err := init.smokeE(e.ctx); err != nil || verdict != "r0=0 r1000=126" {
+			t.Errorf("%s: verdicts %q %v, want Strict", l.name, verdict, err)
+		}
+	}
+	if state, err := s.Publish(e.ctx, sharedClassChangePolicy("ended", fullpolicy.Audit)); err != nil || state.Class != sharedClassAudit {
+		t.Fatalf("Strict -> Audit with the locks free: %+v %v", state, err)
 	}
 }
 

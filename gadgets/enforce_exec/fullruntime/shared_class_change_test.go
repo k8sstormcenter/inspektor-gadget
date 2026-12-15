@@ -795,7 +795,8 @@ func TestSharedClassChangeStashMissDuringCensusUnknown(t *testing.T) {
 
 // #83 round 9: recursion misses (or an unreadable count) refuse Audit to
 // Strict on the whole node, so the node reports them Degraded, with the
-// reason; a zero count and an object without the class change report nothing.
+// reason (ErrSharedSetnsStashMissed only for a miss that was read); a zero
+// count and an object without the class change report nothing.
 func TestSharedClassChangeMissesDegraded(t *testing.T) {
 	for name, c := range map[string]struct {
 		classChange bool
@@ -815,6 +816,9 @@ func TestSharedClassChangeMissesDegraded(t *testing.T) {
 		err := n.k3MissesDegraded()
 		if (err != nil) != (c.want != "") || err != nil && (!strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "Audit to Strict switch refused on this node")) {
 			t.Errorf("%s: %v, want %q", name, err, c.want)
+		}
+		if missed := name == "missed"; errors.Is(err, ErrSharedSetnsStashMissed) != missed {
+			t.Errorf("%s: %v, want ErrSharedSetnsStashMissed %v", name, err, missed)
 		}
 	}
 }

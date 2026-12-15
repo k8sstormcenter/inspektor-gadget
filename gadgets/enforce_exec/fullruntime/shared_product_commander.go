@@ -227,17 +227,21 @@ var errSharedPublishUnknown = errors.New("publication outcome unknown")
 // the staged object (if any) was released, or orphaned (still held) when
 // its release failed and retried by each later stage: the route read back
 // after a lost reply, a cancelled context or a failed undo proves the
-// kernel did not commit it; or the publish never reached the kernel; or a class-change
-// census failed (transport, context, code or reply) on a route it had read
-// ACTIVE for the binding's cgroup, read again unchanged after the failure,
-// with the admin thread still running.
+// kernel did not commit it; or the publish never reached the kernel; or the
+// caller's context ended with no publish sent or every one refused
+// (endedRevisionError); or a class-change census failed (transport, context,
+// code or reply) on a route it had read ACTIVE for the binding's cgroup, read
+// again unchanged after the failure, with the admin thread still running. If
+// this revision first found the slot's earlier, undecided one committed, the
+// previous route is that one's.
 //
 // It is sufficient, not necessary: an error without it is "not proven",
-// never "committed". Other refusals that committed nothing come without it:
-// a wait for the slot or stage lock that ended, a failed or refused stage, a
-// drain or wait that ended after RETRY or BUSY, a census that finds the
-// route free, another cgroup's or not ACTIVE (ErrSharedRouteFree,
-// ErrSharedRetryableRefusal). An unknown outcome is ErrSharedPublishUnknown.
+// never "committed". Other errors that committed nothing come without it:
+// a context that ended on a slot whose earlier revision is undecided, or
+// whose route does not read back as the binding's, a stage that failed or was
+// refused for another reason, a census that finds the route free, another
+// cgroup's or not ACTIVE (ErrSharedRouteFree, ErrSharedRetryableRefusal). An
+// unknown outcome is ErrSharedPublishUnknown.
 var ErrSharedRevisionNotCommitted = errors.New("revision not committed")
 
 // sharedCensusRevisionError is a revision's class-change census error:
@@ -247,6 +251,31 @@ func sharedCensusRevisionError(slot uint32, err error) error {
 		return fmt.Errorf("revise slot %d: class-change census: %w: %w", slot, err, ErrSharedRevisionNotCommitted)
 	}
 	return fmt.Errorf("revise slot %d: class-change census: %w", slot, err)
+}
+
+// endedRevisionError is the error of a revision that the end of ctx stopped
+// with no publish sent, or with every publish it sent refused. It is not
+// committed only while the slot has no undecided earlier revision, the admin
+// thread runs, and the route read now is the binding's ACTIVE one, at
+// generation (0: not read before). Any other err comes back unchanged. The
+// binding's account lock keeps its other revisions and its withdrawal out.
+func (c *productCommander) endedRevisionError(ctx context.Context, slot uint32, cgroup, generation uint64, err error) error {
+	if ctx.Err() == nil || !errors.Is(err, ctx.Err()) || c.control == nil || c.control.thread == nil || c.control.thread.closed() {
+		return err
+	}
+	c.mu.Lock()
+	record := c.slots[slot]
+	decided := record != nil && record.pending == nil
+	c.mu.Unlock()
+	if !decided {
+		return err
+	}
+	route, rerr := c.productRoute(slot)
+	if rerr != nil || route.State.Phase != sharedRouteActive || route.State.Scope != record.scope || route.State.Cgroup != cgroup ||
+		generation != 0 && route.State.Generation != generation {
+		return err
+	}
+	return fmt.Errorf("revise slot %d: %w: %w", slot, err, ErrSharedRevisionNotCommitted)
 }
 
 // sharedRouteActive is SE_ROUTE_ACTIVE.
@@ -783,7 +812,7 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint64, policy SharedBindingPolicy) (uint32, error) {
 	unlock, err := c.lockSlot(ctx, slot)
 	if err != nil {
-		return 0, err
+		return 0, c.endedRevisionError(ctx, slot, cgroup, 0, err)
 	}
 	defer unlock()
 	if err := c.armed(); err != nil {
@@ -857,7 +886,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 		if errors.Is(err, ErrSharedRetryableRefusal) {
 			c.starved(slot)
 		}
-		return 0, err
+		return 0, c.endedRevisionError(ctx, slot, cgroup, route.State.Generation, err)
 	}
 	c.clearRevision(slot, false)
 	defer c.settle(object)
@@ -953,7 +982,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 				// Not committed: after RETRY/BUSY with no error; drop_retired never commits a route.
 				c.discard(context.WithoutCancel(ctx), object)
 				if derr != nil {
-					return code, derr
+					return code, c.endedRevisionError(ctx, slot, cgroup, route.State.Generation, derr)
 				}
 				if drained {
 					c.reportRevision(SharedRevisionStatus{Reason: RevisionDrainTimeout, Slot: slot})
@@ -972,7 +1001,7 @@ func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint6
 					if werr := c.wait(ctx, backoff); werr != nil {
 						// Not committed: after BUSY with no error; wait only sleeps.
 						c.discard(context.WithoutCancel(ctx), object)
-						return code, werr
+						return code, c.endedRevisionError(ctx, slot, cgroup, route.State.Generation, werr)
 					}
 					backoff = min(2*backoff, sharedDrainBackoffMax)
 					if strictward {

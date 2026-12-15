@@ -1442,7 +1442,10 @@ User-approved G025 capacity thresholds:
         from the attach receipt) and any
         miss, or a count it cannot read, is `ErrSharedClassChangeUnstamped`
         (history unknown, switch refused). The count only grows, so this
-        lasts until the node restarts. A skip precedes the capable check it
+        lasts until the node restarts. `Degraded` then reports
+        `ErrSharedSetnsStashMissed`; a count it cannot read is Degraded
+        without that error. A workload needs no privilege for it: a setns
+        that the kernel refuses runs the program too. A skip precedes the capable check it
         misleads, so a census that reads 0 after its reply saw no misread
         up to that reply. A misread after the reply is caught by the commit
         token: a misread setns is judged as live history, which moves the
@@ -1898,10 +1901,16 @@ kernel (the admin thread did not accept it, or skipped it because the
 context had ended) is not committed: its staged object is released, and a
 revision's error wraps `ErrSharedRevisionNotCommitted`. That error is
 sufficient, not necessary: it proves the previous route is still in force,
-but its absence only means "not proven". A revision whose wait for the slot
-or for another stage ended, whose stage failed or was refused, or whose drain
-or wait ended after `RETRY` or `BUSY` committed nothing either, and returns
-without it. In every other case the read-back decides:
+but its absence only means "not proven". A revision stopped by the end of
+the caller's context before its publish (the wait for the slot or for another
+stage, a stage command), or after a publish the kernel refused (the drain or
+wait after `RETRY` or `BUSY`), wraps it too, if the admin thread still runs
+and the route then reads back as the binding's ACTIVE route, at the
+generation read before the stage. It does not wrap it when the slot's earlier
+revision is still undecided. A first publication never wraps it: there is no
+previous route. A stage that failed or was refused for another reason
+committed nothing either, and returns without it. In every other case the
+read-back decides:
 
 - **Committed**: the route is ACTIVE with this node's scope and cgroup, at
   generation expected+1, and the ACTIVE record's ticket names the staged
