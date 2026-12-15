@@ -414,14 +414,14 @@ manifest of its architecture.
 
 | Profile | Image (local reference) | Arch | Manifest digest | Index digest |
 |---|---|---|---|---|
-| `g19pkg64` | `enforce-exec-shared:g19pkg64` | `amd64` | `sha256:180aaaa21889c9959e497c4c30ed4d47df954f3454f7ecec35cbefe3cbecdb26` | `sha256:b60ab8e6994590021e878c1421bf5856546149fe57f62ce19c18bf7c3763043d` |
-| `g19pkg64` | `enforce-exec-shared:g19pkg64` | `arm64` | `sha256:016e2124db035f5f5214af2c4bc8697105707652ca3f3e97cb5a3727bfa4b0ba` | `sha256:b60ab8e6994590021e878c1421bf5856546149fe57f62ce19c18bf7c3763043d` |
-| `g19pkg128` | `enforce-exec-shared:g19pkg128` | `amd64` | `sha256:909fd38064ca2a2d15636b470be8da481d9e93402c984c52598097342ff49fb3` | `sha256:c2ade38138c34d7b0896c06309f143d082adf1ab0634ad5b4772a3f7824595cc` |
-| `g19pkg128` | `enforce-exec-shared:g19pkg128` | `arm64` | `sha256:5f8c429b099fe7bfbb4eb53b8cb866b1ce24d847e301805c4c876e03483b4872` | `sha256:c2ade38138c34d7b0896c06309f143d082adf1ab0634ad5b4772a3f7824595cc` |
-| `g19pkg256` | `enforce-exec-shared:g19pkg256` | `amd64` | `sha256:a3cdf640f8952fce7f6e5569231a1e40d5729df81e3a650bfbbdfc97f5bb6f5a` | `sha256:4b426657fd5cfe5055289b66367a761fd8de5f4d0102cf5d99cf3009537cb713` |
-| `g19pkg256` | `enforce-exec-shared:g19pkg256` | `arm64` | `sha256:9dd41fddc1a5f534ff0b1389ba4a835e1cf756cb7e31d430d5a6407ea5dcfe1e` | `sha256:4b426657fd5cfe5055289b66367a761fd8de5f4d0102cf5d99cf3009537cb713` |
-| `g19pkg512` | `enforce-exec-shared:g19pkg512` | `amd64` | `sha256:84130712eaacc8c2e99ae7c0a2d3136bfbbc5ff7e5f7b1e0de6ae410e2da27f5` | `sha256:7d8f2b825b33431cb9c84feb95ea17e001532759644bad866e59c2ba484e8a86` |
-| `g19pkg512` | `enforce-exec-shared:g19pkg512` | `arm64` | `sha256:8bbcd91fb77ee14b6bf5bdd9d65aa5cbded9000e38256c7cf60912b8f76fa96c` | `sha256:7d8f2b825b33431cb9c84feb95ea17e001532759644bad866e59c2ba484e8a86` |
+| `g19pkg64` | `enforce-exec-shared:g19pkg64` | `amd64` | `sha256:01f5d7dee78155d9a5c2a303297a42dea66c4eec9fa6f36f2953756f7c6da718` | `sha256:ac0a44c89e501c81d2f8f43fa5894104402f71ae0740423eba1a8f149ff45bc2` |
+| `g19pkg64` | `enforce-exec-shared:g19pkg64` | `arm64` | `sha256:2ec5761b045b769c84a12d4731ee3e9d016a314d6623309809fb55075bd8a5f6` | `sha256:ac0a44c89e501c81d2f8f43fa5894104402f71ae0740423eba1a8f149ff45bc2` |
+| `g19pkg128` | `enforce-exec-shared:g19pkg128` | `amd64` | `sha256:df0f092d05fcf6c53ed8eb9d0cd6be00eda77a350ff16e375e2e3155c0466b4f` | `sha256:df8bf9f466b9a336ab88f3ae8d53bc9d84221979f4f1cc3ddfb7d0864141e4e1` |
+| `g19pkg128` | `enforce-exec-shared:g19pkg128` | `arm64` | `sha256:c1246e013cea1d89a9d6475bc78c9e18bbb48ff07b9908fb8992934c4ceb6a0b` | `sha256:df8bf9f466b9a336ab88f3ae8d53bc9d84221979f4f1cc3ddfb7d0864141e4e1` |
+| `g19pkg256` | `enforce-exec-shared:g19pkg256` | `amd64` | `sha256:a86e00c844fedabce1643a5a9cf2fedc63fadbca9f39e2931a4fff82cb306a14` | `sha256:cf596db9a9113c83d3f8c32e73a4c09a236681ba2a3022ddefcbf29b4c120217` |
+| `g19pkg256` | `enforce-exec-shared:g19pkg256` | `arm64` | `sha256:1b50c5defc4da4ffbc988f3b0698bd2b49308d6845a7ad217478d660538657d0` | `sha256:cf596db9a9113c83d3f8c32e73a4c09a236681ba2a3022ddefcbf29b4c120217` |
+| `g19pkg512` | `enforce-exec-shared:g19pkg512` | `amd64` | `sha256:e4b93e462a1766a080c9674d0205ced6cbe450c13688195a50ac368d91ff794a` | `sha256:2603abbaae5a4646048e8c25e0e663674a8790770b98148bdf889c7d5cc68b37` |
+| `g19pkg512` | `enforce-exec-shared:g19pkg512` | `arm64` | `sha256:84b20fe6c0287aa52b0e9dc5bd1ad6b4ac469914ee86082952d1758313fe61f4` | `sha256:2603abbaae5a4646048e8c25e0e663674a8790770b98148bdf889c7d5cc68b37` |
 
 The reference (tag) is not part of any digest.
 
