@@ -560,8 +560,9 @@ func joinIfErr(err, cleanup error) error {
 // discard releases the object of a failed publication; one whose release
 // fails is kept as an orphan (still held, counted in PolicyObjectsOrphaned)
 // and retried by the next stage; the failure is returned.
-// Every call is bounded by sharedTeardownTimeout: callers pass the
-// WithoutCancel context of an operation whose own context may have ended.
+// Every call is bounded by sharedTeardownTimeout. An object the calling
+// operation staged itself is discarded with its WithoutCancel context (its
+// own may have ended), any other one with the caller's.
 func (c *productCommander) discard(ctx context.Context, object uint32) error {
 	ctx, cancel := context.WithTimeout(ctx, sharedTeardownTimeout)
 	defer cancel()
@@ -695,13 +696,21 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 		}
 		imageHandle, imageDev = 0, 0
 	}
+	// Only the set this call built: build already cleaned up after its own
+	// failure, and a set it could not clean stays faulted for the retry.
+	teardown := func() error {
+		if imageHandle == 0 {
+			return nil
+		}
+		return c.image.teardown(ctx, slot)
+	}
 	execMap, err := sharedExecMapFlags(policy.ExecMap, policy.Source, imageHandle)
 	if err != nil {
-		return 0, joinIfErr(fmt.Errorf("publish slot %d: %w", slot, err), c.image.teardown(ctx, slot))
+		return 0, joinIfErr(fmt.Errorf("publish slot %d: %w", slot, err), teardown())
 	}
 	object, generation, err := c.stage(ctx, compiled)
 	if err != nil {
-		return 0, joinIfErr(err, c.image.teardown(ctx, slot))
+		return 0, joinIfErr(err, teardown())
 	}
 	defer c.settle(object)
 	// M4: one policy per binding, so the slot's epoch-bank cell is its own
@@ -713,7 +722,7 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 	})
 	if err != nil {
 		c.discard(context.WithoutCancel(ctx), object)
-		return 0, joinIfErr(err, c.image.teardown(ctx, slot))
+		return 0, joinIfErr(err, teardown())
 	}
 	code, err := c.control.runAnswered(ctx, "opaque_real_route_publish", body)
 	record := func() {
@@ -734,12 +743,12 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 		c.discard(context.WithoutCancel(ctx), object)
 		// The code is the result: a failed teardown is the set's fault
 		// (health), never the publication's error.
-		_ = c.image.teardown(ctx, slot)
+		_ = teardown()
 		return code, nil
 	case errors.Is(err, errSharedCommandNotRun):
 		// The kernel never saw the publish: nothing to read back.
 		c.discard(context.WithoutCancel(ctx), object)
-		return code, joinIfErr(err, c.image.teardown(ctx, slot))
+		return code, joinIfErr(err, teardown())
 	}
 	// Outcome unknown (lost reply, or an undo that failed): the route read
 	// back decides (review M2). Only this node's own scope and cgroup on a
@@ -749,7 +758,7 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 	switch {
 	case readErr == nil && route.State.Phase == 0:
 		c.discard(context.WithoutCancel(ctx), object)
-		return code, joinIfErr(err, c.image.teardown(ctx, slot))
+		return code, joinIfErr(err, teardown())
 	case readErr == nil && err != nil && route.State.Scope == scope && route.State.Cgroup == cgroup:
 		// Committed, then the reply was lost: record it (scope, object,
 		// identity; the epoch is the compiled one this request carried),
@@ -1151,7 +1160,9 @@ func (c *productCommander) resolvePending(ctx context.Context, slot uint32, cgro
 		record.pending = nil
 		c.releasing++
 		c.mu.Unlock()
-		c.discard(context.WithoutCancel(ctx), p.object)
+		// An earlier revision's object: the caller's context bounds it (a
+		// failure leaves an orphan, retried by the next stage).
+		c.discard(ctx, p.object)
 		c.mu.Lock()
 		c.releasing--
 		c.mu.Unlock()
@@ -1357,9 +1368,10 @@ func (c *productCommander) recycle(ctx context.Context, slot uint32) (uint32, er
 		c.releaseTaken(ctx, slot, record, stale)
 	}
 	// G020: both records are FREE, so the image set is RETIRING: exact
-	// deletes and reclaim. A failure keeps it charged (health: Degraded)
-	// and the slot's next first publication retries the discard.
-	_ = c.image.teardown(ctx, slot)
+	// deletes and reclaim, until ctx ends. A failure keeps it charged and
+	// faulted (health: Degraded): the retry ticker or the slot's next first
+	// publication discards it.
+	_ = c.image.clean(ctx, slot)
 	return code, nil
 }
 

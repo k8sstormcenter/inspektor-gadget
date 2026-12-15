@@ -505,7 +505,9 @@ func (p *productRoutePublisher) release(ctx context.Context, slot uint32, cgroup
 	}
 	for k, step := range []func() (uint32, error){
 		func() (uint32, error) { return p.cmd.withdraw(ctx, slot, cgroup) },
-		func() (uint32, error) { return p.cmd.recycle(ctx, slot) },
+		// Under pollCtx: the route is withdrawn, so Close need not wait for
+		// the slot's cleanup.
+		func() (uint32, error) { return p.cmd.recycle(p.pollCtx, slot) },
 	} {
 		name := [...]string{"withdraw", "recycle"}[k]
 		if k == 1 {

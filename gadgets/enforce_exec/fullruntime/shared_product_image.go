@@ -195,7 +195,7 @@ type productImageSlot struct {
 }
 
 // productImageIndex runs the image commands for the product commander.
-// build, teardown and retryFault change a slot's set: their caller holds the
+// build, clean, teardown and retryFault change a slot's set: their caller holds the
 // slot's lock (productCommander.slotLock). mu is taken after it.
 type productImageIndex struct {
 	run      func(ctx context.Context, name string, body []byte) (uint32, error)
@@ -283,7 +283,7 @@ func (x *productImageIndex) sealed(slot uint32, scope uint64) (uint64, uint32) {
 // every step's kernel counts recorded in the ledger. Any failure discards
 // the set (abort, exact deletes, reclaim) and wraps
 // ErrSharedImageIndexUnavailable. A set left from an earlier publication
-// of the slot is discarded first.
+// of the slot is discarded first, under the caller's context.
 func (x *productImageIndex) build(ctx context.Context, slot uint32, scope uint64, init SharedInitIdentity) (uint64, uint32, error) {
 	if x == nil || x.resolver == nil {
 		return 0, 0, fmt.Errorf("%w: no container runtime source", ErrSharedImageIndexUnavailable)
@@ -297,7 +297,7 @@ func (x *productImageIndex) build(ctx context.Context, slot uint32, scope uint64
 		return 0, 0, fmt.Errorf("%w: the binding has no container ID", ErrSharedImageIndexUnavailable)
 	}
 	defer x.enter(slot)()
-	if err := x.teardown(ctx, slot); err != nil {
+	if err := x.clean(ctx, slot); err != nil {
 		return 0, 0, fmt.Errorf("%w: slot %d holds an earlier image set: %w", ErrSharedImageIndexUnavailable, slot, err)
 	}
 	layers, err := x.resolver.Resolve(ctx, init.ContainerID, init)
@@ -442,16 +442,22 @@ func (x *productImageIndex) settle(ctx context.Context, slot uint32, s *productI
 	return d.Present, nil
 }
 
-// teardown discards the slot's set (nil: nothing) with a context of its
-// own, bounded by sharedTeardownTimeout, so the caller's ended context never
-// leaves it held. If that fails, the set stays tracked with a fault: health
-// reports it (Degraded) until the retry or the slot's next build discards
-// it. A referenced set is a publication's: kept, not faulted.
+// teardown discards the set the calling operation itself created, with a
+// context of its own, so the operation's ended context never leaves it held.
+// Any other set goes through clean, under the caller's context.
 func (x *productImageIndex) teardown(ctx context.Context, slot uint32) error {
+	return x.clean(context.WithoutCancel(ctx), slot)
+}
+
+// clean discards the slot's set (nil: nothing) until ctx ends, at most
+// sharedTeardownTimeout. If that fails, the set stays tracked with a fault:
+// health reports it (Degraded) until the retry or the slot's next build
+// discards it. A referenced set is a publication's: kept, not faulted.
+func (x *productImageIndex) clean(ctx context.Context, slot uint32) error {
 	if x == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTeardownTimeout)
+	ctx, cancel := context.WithTimeout(ctx, sharedTeardownTimeout)
 	defer cancel()
 	x.mu.Lock()
 	s := x.slots[slot]
@@ -581,19 +587,15 @@ func (x *productImageIndex) faults() []uint32 {
 }
 
 // retryFault retries the discard of slot's set if it is still faulted (its
-// caller listed it before it took the slot's lock). Unlike teardown it
-// stops when ctx ends, after the kernel command in flight.
+// caller listed it before it took the slot's lock).
 func (x *productImageIndex) retryFault(ctx context.Context, slot uint32) {
 	x.mu.Lock()
 	s := x.slots[slot]
 	faulted := s != nil && s.fault != nil
 	x.mu.Unlock()
-	if !faulted {
-		return
+	if faulted {
+		_ = x.clean(ctx, slot) // success forgets it; else retried later
 	}
-	ctx, cancel := context.WithTimeout(ctx, sharedTeardownTimeout)
-	defer cancel()
-	_ = x.discard(ctx, slot, s) // success forgets it; else retried later
 }
 
 // health compares every quiescent slot's kernel key cells with the ledger

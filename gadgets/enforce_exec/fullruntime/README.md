@@ -1801,10 +1801,13 @@ text at most, so it cannot make a terminal error retryable. Stages run one
 at a time, a failed one's cleanup included; a stage waits for another one
 only until its own context ends. The image index does the same for its BEGIN: the
 set is tracked by its scope from BEGIN on, so a BEGIN whose call failed
-after the kernel ran it is found and discarded at once. Every discard of
-a failed build or publication (BEGIN, the ledger reservation, the keys,
-the publish) and of a recycle runs with a context of its own, bounded by
-the same timeout. If it fails, the set stays tracked with a fault, the
+after the kernel ran it is found and discarded at once. Cleanup is
+detached from the caller's context only for what that call created: the
+discard of a failed build or publication (BEGIN, the ledger reservation,
+the keys, the publish) runs with a context of its own, bounded by the same
+timeout. A set or an object left by an earlier operation (a build's
+earlier set, a recycle's set, an earlier revision's object) is discarded
+only until the caller's context ends, at most that timeout. If a set's discard fails, the set stays tracked with a fault, the
 slot's next build discards it first, and health reports it (Degraded)
 until it is released. A retry ticker of the publisher (every 30 s, stopped
 and joined by its Close) retries the discard of every faulted set, each

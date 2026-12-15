@@ -1378,3 +1378,74 @@ func TestSharedProductCleanupErrorIdentity(t *testing.T) {
 		}
 	})
 }
+
+// TestSharedProductEarlierSetUsesCallersContext: the cleanup of an image set
+// the operation did not create (a faulted earlier set before a first
+// publication, the published set of a recycle) ends with the caller's
+// context instead of running for sharedTeardownTimeout, and is not tried
+// again. The set stays faulted and the ticker's retry frees it.
+func TestSharedProductEarlierSetUsesCallersContext(t *testing.T) {
+	policy, _ := sharedCompiledTestPolicy(t)
+	for name, tc := range map[string]struct {
+		setup func(*testing.T, *sharedImageIndexFixture)
+		op    func(context.Context, *productCommander) error
+		want  error
+	}{
+		"publishFirst": {
+			setup: func(t *testing.T, f *sharedImageIndexFixture) { faultImageSlot0(t, f) },
+			op: func(ctx context.Context, c *productCommander) error {
+				_, err := c.publishFirst(ctx, 0, 0xc0, policy, sharedImageTestInit)
+				return err
+			},
+			want: context.DeadlineExceeded,
+		},
+		"recycle": {
+			setup: func(t *testing.T, f *sharedImageIndexFixture) {
+				if code, err := f.cmd.publishFirst(t.Context(), 0, 0xc0, policy, sharedImageTestInit); err != nil || code != sharedProductOK {
+					t.Fatalf("publish: %d %v", code, err)
+				}
+			},
+			op: func(ctx context.Context, c *productCommander) error {
+				code, err := c.recycle(ctx, 0)
+				if err == nil && code != sharedProductOK {
+					err = fmt.Errorf("recycle code %d", code)
+				}
+				return err // the route is recycled: only the set is left
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSharedImageIndexFixture(t, 3)
+			tc.setup(t, f)
+			x := f.cmd.image
+			run := x.run
+			live := 0 // image commands sent under a context that had not ended
+			x.run = func(ctx context.Context, _ string, _ []byte) (uint32, error) {
+				if ctx.Err() == nil {
+					live++
+				}
+				<-ctx.Done() // the kernel never answers
+				return 0, ctx.Err()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			err := tc.op(ctx, f.cmd)
+			if took := time.Since(start); took > 2*time.Second {
+				t.Errorf("returned after %v, its deadline was 100ms", took)
+			}
+			if !errors.Is(err, tc.want) {
+				t.Errorf("got %v, want %v", err, tc.want)
+			}
+			if live != 1 {
+				t.Errorf("%d cleanup attempts, want 1", live)
+			}
+			if err := x.health(); err == nil {
+				t.Error("the set left behind is not reported by health")
+			}
+			x.run = run
+			f.cmd.retryImages(t.Context())
+			assertImageSlot0Free(t, f)
+		})
+	}
+}
