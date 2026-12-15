@@ -55,8 +55,8 @@ type productCommander struct {
 	profile                     SharedProfile
 	random                      func() (uint64, error)
 
-	// slotMus holds one mutex per slot (slotMutex).
-	slotMus sync.Map // uint32 -> *sync.Mutex
+	// slotLocks holds one lock per slot (slotLock).
+	slotLocks sync.Map // uint32 -> chan struct{}
 
 	// stageMu serializes object selection and staging: two concurrent first
 	// publications never pick the same FREE object.
@@ -110,34 +110,51 @@ type productCommander struct {
 	roots sharedBytesMap
 }
 
-// slotMutex is the slot's single-writer lock: publishFirst, revise, recycle
-// and the retry of a faulted image discard hold it across all they do, so
-// one slot's image set is never changed by two of them at once.
+// slotLock is the slot's single-writer lock (a send takes it, a receive
+// frees it): publishFirst, revise, recycle and the retry of a faulted image
+// discard hold it across all they do, so one slot's image set is never
+// changed by two of them at once.
 //
-// Lock order: the slot's mutex, then stageMu, then c.mu or the image index's
-// mu, never the reverse. retryImage, which runs under stageMu and another
-// slot's mutex, only tries it and skips a busy slot.
-func (c *productCommander) slotMutex(slot uint32) *sync.Mutex {
-	m, _ := c.slotMus.LoadOrStore(slot, &sync.Mutex{})
-	return m.(*sync.Mutex)
+// Lock order: the slot's lock, then stageMu, then c.mu or the image index's
+// mu, never the reverse. No operation takes two slots' locks.
+func (c *productCommander) slotLock(slot uint32) chan struct{} {
+	l, _ := c.slotLocks.LoadOrStore(slot, make(chan struct{}, 1))
+	return l.(chan struct{})
 }
 
-// retryImage retries the discard of one faulted image set whose retry is
-// due (each at most once per sharedImageRetryInterval, bounded by
-// sharedTeardownTimeout), so a one-time failure heals without a new build of
-// the slot. A slot whose mutex is held is skipped. It runs at each stage and
-// from the publisher's retry ticker (startImageRetry), never from health,
+// lockSlot waits for the slot's lock until ctx ends; the caller then sends
+// no command. The returned func frees the lock.
+func (c *productCommander) lockSlot(ctx context.Context, slot uint32) (func(), error) {
+	err := ctx.Err()
+	if err == nil {
+		l := c.slotLock(slot)
+		select {
+		case l <- struct{}{}:
+			return func() { <-l }, nil
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	}
+	return nil, fmt.Errorf("slot %d: waiting for its lock: %w", slot, err)
+}
+
+// retryImages retries the discard of every faulted image set once, each
+// bounded by sharedTeardownTimeout, so a one-time failure heals without a
+// new build of the slot. A slot whose lock is held is skipped. Only the
+// publisher's retry ticker runs it (startImageRetry): never a stage, whose
+// publication's deadline another slot's cleanup would use up, nor health,
 // which only reads.
-func (c *productCommander) retryImage(ctx context.Context) {
+func (c *productCommander) retryImages(ctx context.Context) {
 	if c.image == nil {
 		return
 	}
-	now := time.Now()
-	for _, slot := range c.image.faults(now) {
-		if mu := c.slotMutex(slot); mu.TryLock() {
-			c.image.retryFault(ctx, slot, now)
-			mu.Unlock()
-			return
+	for _, slot := range c.image.faults() {
+		l := c.slotLock(slot)
+		select {
+		case l <- struct{}{}:
+			c.image.retryFault(ctx, slot)
+			<-l
+		default:
 		}
 	}
 }
@@ -370,7 +387,6 @@ func (c *productCommander) stage(ctx context.Context, policy sharedCompiledPolic
 	defer c.stageMu.Unlock()
 	c.retryOrphans(ctx)
 	c.retryStale(ctx)
-	c.retryImage(ctx)
 	admission, err := c.profile.Validate()
 	if err != nil {
 		return 0, 0, err
@@ -428,9 +444,7 @@ func (c *productCommander) stage(ctx context.Context, policy sharedCompiledPolic
 			c.mu.Lock()
 			c.used[chosen] = true
 			c.mu.Unlock()
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTeardownTimeout)
-			c.discard(cleanup, chosen)
-			cancel()
+			c.discard(context.WithoutCancel(ctx), chosen)
 		}
 		return 0, 0, sharedProductCodeError("stage", code, err)
 	}
@@ -446,21 +460,12 @@ func (c *productCommander) stage(ctx context.Context, policy sharedCompiledPolic
 		return run(sharedProductStageBody(sharedStageFinalize, chosen, 0, policy.Rules, policy.Class, generation, attempt, nil))
 	}()
 	if stageErr != nil {
-		// Not ctx: a stage that failed because ctx ended must still abort,
-		// else the object stays LOADING; a failed abort is retried by
-		// release (an orphan).
-		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTeardownTimeout)
-		code, err := c.control.run(abortCtx, "opaque_real_policy_stage", sharedProductStageBody(sharedStageAbort, chosen, 0, 0, 0, generation, attempt, nil))
-		cancel()
-		abort := sharedProductCodeError("stage", code, err)
-		c.mu.Lock()
-		if abort == nil {
-			delete(c.used, chosen)
-		} else {
-			c.orphans = append(c.orphans, chosen)
-		}
-		c.mu.Unlock()
-		return 0, 0, fmt.Errorf("stage object %d: %w", chosen, joinIfErr(stageErr, abort))
+		// Not ctx: a stage that failed because ctx ended must still free its
+		// object. discard goes by the object's phase (a FINALIZE that ran
+		// left it READY) and orphans it on a failure, which is not part of
+		// the stage's error.
+		c.discard(context.WithoutCancel(ctx), chosen)
+		return 0, 0, fmt.Errorf("stage object %d: %w", chosen, stageErr)
 	}
 	c.mu.Lock()
 	c.staging[chosen] = true
@@ -513,11 +518,15 @@ func (c *productCommander) drainPending(cells uint32, since uint64) bool {
 	return false
 }
 
+// joinIfErr adds a failed cleanup to err as text only: err alone decides
+// what errors.Is finds, so a cleanup's refusal never makes a terminal err
+// retryable. Without an err (the command's code is the result) it returns
+// nil: the cleanup's fault is reported by health.
 func joinIfErr(err, cleanup error) error {
-	if cleanup == nil {
+	if err == nil || cleanup == nil {
 		return err
 	}
-	return errors.Join(err, fmt.Errorf("cleanup: %w", cleanup))
+	return fmt.Errorf("%w (cleanup: %v)", err, cleanup)
 }
 
 // discard releases the object of a failed publication; one whose release
@@ -616,9 +625,11 @@ func (c *productCommander) armed() error {
 }
 
 func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup uint64, policy SharedBindingPolicy, init SharedInitIdentity) (uint32, error) {
-	mu := c.slotMutex(slot)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock, err := c.lockSlot(ctx, slot)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 	if err := c.armed(); err != nil {
 		return 0, err
 	}
@@ -683,7 +694,10 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 		// Refused: BPF undid everything it did, the image reference
 		// included (the set is RETIRING or was never referenced): free it.
 		c.discard(context.WithoutCancel(ctx), object)
-		return code, c.image.teardown(ctx, slot)
+		// The code is the result: a failed teardown is the set's fault
+		// (health), never the publication's error.
+		_ = c.image.teardown(ctx, slot)
+		return code, nil
 	case errors.Is(err, errSharedCommandNotRun):
 		// The kernel never saw the publish: nothing to read back.
 		c.discard(context.WithoutCancel(ctx), object)
@@ -716,9 +730,11 @@ func (c *productCommander) publishFirst(ctx context.Context, slot uint32, cgroup
 }
 
 func (c *productCommander) revise(ctx context.Context, slot uint32, cgroup uint64, policy SharedBindingPolicy) (uint32, error) {
-	mu := c.slotMutex(slot)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock, err := c.lockSlot(ctx, slot)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 	if err := c.armed(); err != nil {
 		return 0, err
 	}
@@ -1263,12 +1279,13 @@ func (c *productCommander) withdraw(ctx context.Context, slot uint32, cgroup uin
 }
 
 // recycle frees the slot's route. It waits for a publication or revision of
-// the slot still in flight (slotMutex), however long that one's context lets
-// it run.
+// the slot still in flight until ctx ends (lockSlot).
 func (c *productCommander) recycle(ctx context.Context, slot uint32) (uint32, error) {
-	mu := c.slotMutex(slot)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock, err := c.lockSlot(ctx, slot)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 	code, err := c.control.run(ctx, "opaque_real_route_recycle", sharedProductRecycleBody(slot))
 	if err != nil || code != sharedProductOK {
 		return code, err

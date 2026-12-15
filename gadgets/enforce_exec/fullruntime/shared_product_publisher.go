@@ -685,10 +685,10 @@ func (p *productRoutePublisher) Route(slot uint32) (SharedRouteState, error) {
 	return p.cmd.route(slot)
 }
 
-// startImageRetry retries the image index's faulted discards, one set per
-// tick of every, so a one-time teardown failure heals on a node with no
-// later stage. The goroutine belongs to p: Close cancels pollCtx and
-// joins it (pollers.Wait); each retry is bounded by sharedTeardownTimeout.
+// startImageRetry retries the image index's faulted discards at each tick
+// of every, so a one-time teardown failure heals. The goroutine belongs to
+// p: Close cancels pollCtx and joins it (pollers.Wait); each retry is
+// bounded by sharedTeardownTimeout.
 func (p *productRoutePublisher) startImageRetry(c *productCommander, every time.Duration) {
 	p.pollers.Add(1)
 	go func() {
@@ -700,7 +700,7 @@ func (p *productRoutePublisher) startImageRetry(c *productCommander, every time.
 			case <-p.pollCtx.Done():
 				return
 			case <-t.C:
-				c.retryImage(p.pollCtx)
+				c.retryImages(p.pollCtx)
 			}
 		}
 	}()

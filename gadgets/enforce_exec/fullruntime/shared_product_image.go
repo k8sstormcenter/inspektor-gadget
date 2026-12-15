@@ -39,8 +39,8 @@ const (
 	sharedImageInspect = 7
 
 	sharedImageKeysPerCommand = 16
-	// sharedImageRetryInterval spaces the retries of a faulted set's
-	// discard (each bounded by sharedTeardownTimeout).
+	// sharedImageRetryInterval spaces the retries of the faulted sets'
+	// discards (each bounded by sharedTeardownTimeout).
 	sharedImageRetryInterval       = 30 * time.Second
 	sharedProductImageRequestBytes = 320 // struct opaque_real_image_request
 	sharedImageBindingBytes        = 216 // struct se_binding_images
@@ -170,10 +170,10 @@ type sharedImageResolving interface {
 // and its keys in insertion order (the kernel's present count is always a
 // prefix of them: KEYS and DELETE stop at the first key not APPLIED).
 //
-// It has one writer at a time, the holder of the slot's mutex
-// (productCommander.slotMutex), which reads it freely; sealed, the retry
-// and health read it under productImageIndex.mu, so handle, sealed,
-// retryAt and fault are written under both.
+// It has one writer at a time, the holder of the slot's lock
+// (productCommander.slotLock), which reads it freely; sealed, the retry
+// and health read it under productImageIndex.mu, so handle, sealed and
+// fault are written under both.
 type productImageSlot struct {
 	scope      uint64
 	descriptor uint32
@@ -189,8 +189,6 @@ type productImageSlot struct {
 	inserted int
 	deleting bool
 	sealed   bool
-	// retryAt is when the discard of a faulted set may next be retried.
-	retryAt time.Time
 	// fault is a reconciliation that did not settle (still UNCERTAIN) or a
 	// discard that failed: the set stays charged, the node Degraded.
 	fault error
@@ -198,7 +196,7 @@ type productImageSlot struct {
 
 // productImageIndex runs the image commands for the product commander.
 // build, teardown and retryFault change a slot's set: their caller holds the
-// slot's mutex (productCommander.slotMutex). mu is taken after it.
+// slot's lock (productCommander.slotLock). mu is taken after it.
 type productImageIndex struct {
 	run      func(ctx context.Context, name string, body []byte) (uint32, error)
 	bindings sharedBytesMap
@@ -465,9 +463,6 @@ func (x *productImageIndex) teardown(ctx context.Context, slot uint32) error {
 	if err == nil || errors.Is(err, errSharedImageReferenced) {
 		return err
 	}
-	x.mu.Lock()
-	s.retryAt = time.Now().Add(sharedImageRetryInterval)
-	x.mu.Unlock()
 	return x.faulted(slot, s, fmt.Errorf("slot %d image set not discarded: %w", slot, err))
 }
 
@@ -572,31 +567,30 @@ func (x *productImageIndex) faulted(slot uint32, s *productImageSlot, err error)
 	return err
 }
 
-// faults lists the slots whose faulted set's retry is due at now.
-func (x *productImageIndex) faults(now time.Time) []uint32 {
+// faults lists the slots with a faulted set.
+func (x *productImageIndex) faults() []uint32 {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	var due []uint32
+	var slots []uint32
 	for slot, s := range x.slots {
-		if s.fault != nil && !now.Before(s.retryAt) {
-			due = append(due, slot)
+		if s.fault != nil {
+			slots = append(slots, slot)
 		}
 	}
-	return due
+	return slots
 }
 
-// retryFault retries the discard of slot's faulted set if it is still
-// faulted and due (its caller listed it before it took the slot's mutex).
-// Unlike teardown it stops when ctx ends, after the kernel command in flight.
-func (x *productImageIndex) retryFault(ctx context.Context, slot uint32, now time.Time) {
+// retryFault retries the discard of slot's set if it is still faulted (its
+// caller listed it before it took the slot's lock). Unlike teardown it
+// stops when ctx ends, after the kernel command in flight.
+func (x *productImageIndex) retryFault(ctx context.Context, slot uint32) {
 	x.mu.Lock()
 	s := x.slots[slot]
-	if s == nil || s.fault == nil || now.Before(s.retryAt) {
-		x.mu.Unlock()
+	faulted := s != nil && s.fault != nil
+	x.mu.Unlock()
+	if !faulted {
 		return
 	}
-	s.retryAt = now.Add(sharedImageRetryInterval)
-	x.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, sharedTeardownTimeout)
 	defer cancel()
 	_ = x.discard(ctx, slot, s) // success forgets it; else retried later

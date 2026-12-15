@@ -186,12 +186,8 @@ func TestProductCommanderRefusals(t *testing.T) {
 		t.Fatalf("%d commands ran for an uncompiled policy", n)
 	}
 	policy, _ := sharedCompiledTestPolicy(t)
-	f.fakes["opaque_real_policy_stage"].respond = func(r []byte) uint32 {
-		if binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) == sharedStageWrite {
-			return sharedProductRetry
-		}
-		return sharedProductOK
-	}
+	k := installSharedArenaKernel(f)
+	k.refuseWrite = true
 	if _, err := f.cmd.publishFirst(t.Context(), 0, 1, policy, init); err == nil {
 		t.Fatal("refused write published")
 	}
@@ -1411,5 +1407,39 @@ func TestProductCommanderStageCancelledDuringBegin(t *testing.T) {
 	f.fakes["opaque_real_policy_stage"].respond = arena
 	if object, _, err := f.cmd.stage(t.Context(), policy); err != nil || object != 0 {
 		t.Fatalf("stage after the cancelled BEGIN: object %d %v, want object 0", object, err)
+	}
+}
+
+// TestProductCommanderReviseCancelledDuringFinalize: a revision whose ctx
+// ends while FINALIZE runs left its object READY, which ABORT refuses. The
+// object is retired and reclaimed at once, the error is the cancellation
+// alone (not retryable), and the slot is not counted as starved.
+func TestProductCommanderReviseCancelledDuringFinalize(t *testing.T) {
+	f := newSharedCommanderFixtureFor(t, sharedFloorProfile())
+	k := installSharedArenaKernel(f)
+	policy, _ := sharedCompiledTestPolicy(t)
+	if code, err := f.cmd.publishFirst(t.Context(), 0, 100, policy, sharedImageTestInit); err != nil || code != sharedProductOK {
+		t.Fatalf("publish: %d %v", code, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	arena := f.fakes["opaque_real_policy_stage"].respond
+	f.fakes["opaque_real_policy_stage"].respond = func(r []byte) uint32 {
+		if binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) == sharedStageFinalize {
+			defer cancel()
+		}
+		return arena(r)
+	}
+	_, err := f.cmd.revise(ctx, 0, 100, policy)
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrSharedRetryableRefusal) {
+		t.Errorf("revise cancelled during FINALIZE: %v, want context.Canceled, not retryable", err)
+	}
+	f.cmd.mu.Lock()
+	defer f.cmd.mu.Unlock()
+	if k.phase[0] != sharedObjectReady || k.phase[1] != sharedObjectFree {
+		t.Errorf("phases %v, want object 0 READY (published) and 1 FREE", k.phase)
+	}
+	if len(f.cmd.used) != 1 || len(f.cmd.orphans) != 0 || len(f.cmd.starvedSince) != 0 {
+		t.Errorf("used %v orphans %v starved %v", f.cmd.used, f.cmd.orphans, f.cmd.starvedSince)
 	}
 }

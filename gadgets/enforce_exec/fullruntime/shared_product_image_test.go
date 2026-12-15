@@ -1047,7 +1047,6 @@ func faultImageSlot0(t *testing.T, f *sharedImageIndexFixture) *productImageSlot
 	if s == nil || s.fault == nil {
 		t.Fatalf("set after the failed teardown: %+v", s)
 	}
-	s.retryAt = time.Time{} // its retry is due
 	return s
 }
 
@@ -1069,9 +1068,9 @@ func assertImageSlot0Free(t *testing.T, f *sharedImageIndexFixture) {
 	}
 }
 
-// TestSharedProductImageHealthOnlyReads: with a faulted set whose retry is
-// due and whose ABORT would hang, health reports the fault at once and
-// sends no kernel command; the next stage's retry heals it.
+// TestSharedProductImageHealthOnlyReads: with a faulted set whose ABORT
+// would hang, health reports the fault at once and sends no kernel command;
+// the next retry heals it.
 func TestSharedProductImageHealthOnlyReads(t *testing.T) {
 	f := newSharedImageIndexFixture(t, 3)
 	x := f.cmd.image
@@ -1090,12 +1089,7 @@ func TestSharedProductImageHealthOnlyReads(t *testing.T) {
 	if err == nil || commands.Load() != 0 || took > time.Second {
 		t.Fatalf("health: %v after %v, %d kernel commands", err, took, commands.Load())
 	}
-	_, policy := sharedCompiledTestPolicy(t)
-	object, _, err := f.cmd.stage(t.Context(), policy)
-	if err != nil {
-		t.Fatalf("stage: %v", err)
-	}
-	f.cmd.settle(object)
+	f.cmd.retryImages(t.Context())
 	assertImageSlot0Free(t, f)
 }
 
@@ -1136,7 +1130,7 @@ func TestSharedProductImageFaultedSetReferencedClears(t *testing.T) {
 	f.kernel.mu.Lock()
 	f.kernel.state[0].Descriptors[0].References++ // the publication
 	f.kernel.mu.Unlock()
-	f.cmd.retryImage(t.Context())
+	f.cmd.retryImages(t.Context())
 	x.mu.Lock()
 	fault := s.fault
 	x.mu.Unlock()
@@ -1211,54 +1205,176 @@ func TestSharedProductRecycleWaitsForPublish(t *testing.T) {
 	assertImageSlot0Free(t, f)
 }
 
-// TestSharedProductSlotMutex: publishFirst, revise and recycle wait for the
-// slot's mutex; the retry of a faulted set skips a busy slot at once.
-func TestSharedProductSlotMutex(t *testing.T) {
+// holdSlot0 runs the retry of slot 0's faulted set and holds it in its
+// ABORT, with the slot's lock; the returned func lets it finish.
+func holdSlot0(t *testing.T, f *sharedImageIndexFixture) func() {
+	t.Helper()
+	faultImageSlot0(t, f)
+	x := f.cmd.image
+	run := x.run
+	held, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	x.run = func(ctx context.Context, name string, body []byte) (uint32, error) {
+		once.Do(func() { close(held); <-release })
+		return run(ctx, name, body)
+	}
+	p := newProductRoutePublisher(f.cmd, nil)
+	p.startImageRetry(f.cmd, time.Millisecond)
+	go func() {
+		defer close(done)
+		<-release
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			x.mu.Lock()
+			tracked := len(x.slots)
+			x.mu.Unlock()
+			if tracked == 0 {
+				break
+			}
+		}
+		_ = p.Close()
+	}()
+	<-held
+	return func() { close(release); <-done }
+}
+
+// TestSharedProductSlotLockCancelled: publishFirst, revise and recycle of a
+// slot whose faulted set the ticker is discarding return when their context
+// ends, and send no command.
+func TestSharedProductSlotLockCancelled(t *testing.T) {
 	policy, _ := sharedCompiledTestPolicy(t)
-	for name, op := range map[string]func(*productCommander) error{
-		"publishFirst": func(c *productCommander) error {
-			_, err := c.publishFirst(t.Context(), 0, 0xc0, policy, sharedImageTestInit)
+	for name, op := range map[string]func(context.Context, *productCommander) error{
+		"publishFirst": func(ctx context.Context, c *productCommander) error {
+			_, err := c.publishFirst(ctx, 0, 0xc0, policy, sharedImageTestInit)
 			return err
 		},
-		"revise": func(c *productCommander) error {
-			_, _ = c.revise(t.Context(), 0, 0xc0, policy) // no route: refused
-			return nil
+		"revise": func(ctx context.Context, c *productCommander) error {
+			_, err := c.revise(ctx, 0, 0xc0, policy)
+			return err
 		},
-		"recycle": func(c *productCommander) error {
-			_, err := c.recycle(t.Context(), 0)
+		"recycle": func(ctx context.Context, c *productCommander) error {
+			_, err := c.recycle(ctx, 0)
 			return err
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSharedImageIndexFixture(t, 3)
-			mu := f.cmd.slotMutex(0)
-			mu.Lock()
+			finish := holdSlot0(t, f)
+			sent := func() int {
+				return len(f.fakes["opaque_real_policy_stage"].requests) + len(f.fakes["opaque_real_route_publish"].requests) + len(f.fakes["opaque_real_route_recycle"].requests)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- op(f.cmd) }()
+			go func() { done <- op(ctx, f.cmd) }()
 			select {
 			case err := <-done:
-				t.Errorf("ran while the slot was busy: %v", err)
-				mu.Unlock()
-				return
-			case <-time.After(100 * time.Millisecond):
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("while the slot was held: %v, want its deadline", err)
+				}
+				finish()
+			case <-time.After(2 * time.Second):
+				t.Error("still waiting for the slot after its context ended")
+				finish()
+				<-done
 			}
-			mu.Unlock()
-			if err := <-done; err != nil {
-				t.Fatal(err)
+			if n := sent(); n != 0 {
+				t.Errorf("%d commands sent", n)
 			}
+			assertImageSlot0Free(t, f)
 		})
 	}
-	t.Run("retry", func(t *testing.T) {
-		f := newSharedImageIndexFixture(t, 3)
-		s := faultImageSlot0(t, f)
-		mu := f.cmd.slotMutex(0)
-		mu.Lock()
-		f.cmd.retryImage(t.Context())
-		if s.fault == nil || !s.retryAt.IsZero() {
-			t.Errorf("the retry touched a busy slot: %+v", s)
+}
+
+// TestSharedProductRetrySkipsBusySlot: the retry of a faulted set skips a
+// slot whose lock is held, at once, and heals it once the lock is free.
+func TestSharedProductRetrySkipsBusySlot(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 3)
+	faultImageSlot0(t, f)
+	before := len(f.fakes[sharedImageCommand].requests)
+	unlock, err := f.cmd.lockSlot(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cmd.retryImages(t.Context())
+	if n := len(f.fakes[sharedImageCommand].requests) - before; n != 0 {
+		t.Errorf("the retry sent %d commands on a busy slot", n)
+	}
+	unlock()
+	f.cmd.retryImages(t.Context())
+	assertImageSlot0Free(t, f)
+}
+
+// TestSharedProductPublishIgnoresOtherSlotsFault: the publication of a
+// healthy slot never cleans another slot's faulted set, whose commands here
+// would use up its deadline.
+func TestSharedProductPublishIgnoresOtherSlotsFault(t *testing.T) {
+	f := newSharedImageIndexFixture(t, 3)
+	policy, _ := sharedCompiledTestPolicy(t)
+	s := faultImageSlot0(t, f)
+	x := f.cmd.image
+	run := x.run
+	x.run = func(ctx context.Context, name string, body []byte) (uint32, error) {
+		if binary.LittleEndian.Uint32(body[20:]) == 0 {
+			t.Error("a command on the faulted slot 0")
+			<-ctx.Done()
+			return 0, ctx.Err()
 		}
-		mu.Unlock()
-		f.cmd.retryImage(t.Context())
-		assertImageSlot0Free(t, f)
+		return run(ctx, name, body)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if code, err := f.cmd.publishFirst(ctx, 1, 0xc1, policy, sharedImageTestInit); err != nil || code != sharedProductOK {
+		t.Fatalf("publish of slot 1: %d %v", code, err)
+	}
+	if s.fault == nil {
+		t.Error("slot 0 is no longer faulted")
+	}
+}
+
+// TestSharedProductCleanupErrorIdentity: a failed cleanup (the image set's
+// ABORT or RECLAIM answers RETRY) never makes a publication's terminal
+// result retryable, nor replaces its refusal code.
+func TestSharedProductCleanupErrorIdentity(t *testing.T) {
+	policy, _ := sharedCompiledTestPolicy(t)
+	setup := func(t *testing.T) *sharedImageIndexFixture {
+		f := newSharedImageIndexFixture(t, 3)
+		f.fakes[sharedImageCommand].respond = func(r []byte) uint32 {
+			switch binary.LittleEndian.Uint32(r[sharedProductHeaderBytes+16:]) {
+			case sharedImageAbort, sharedImageReclaim:
+				return sharedProductRetry
+			}
+			return f.kernel.command(r)
+		}
+		return f
+	}
+	t.Run("stage refused", func(t *testing.T) {
+		f := setup(t)
+		f.fakes["opaque_real_policy_stage"].respond = func([]byte) uint32 { return sharedProductRefused }
+		_, err := f.cmd.publishFirst(t.Context(), 0, 0xc0, policy, sharedImageTestInit)
+		if err == nil || errors.Is(err, ErrSharedRetryableRefusal) || !strings.Contains(err.Error(), "cleanup: ") {
+			t.Fatalf("publish: %v, want a terminal error with the cleanup as text", err)
+		}
+		if err := f.cmd.image.health(); err == nil {
+			t.Error("the failed cleanup is not reported by health")
+		}
+	})
+	t.Run("publish refused", func(t *testing.T) {
+		f := setup(t)
+		f.kernel.publishCode = sharedProductRefused
+		code, err := f.cmd.publishFirst(t.Context(), 0, 0xc0, policy, sharedImageTestInit)
+		if err != nil || code != sharedProductRefused {
+			t.Fatalf("publish: %d %v, want REFUSED", code, err)
+		}
+		if err := f.cmd.image.health(); err == nil {
+			t.Error("the failed cleanup is not reported by health")
+		}
+	})
+	t.Run("publish undo failed", func(t *testing.T) {
+		f := setup(t)
+		f.kernel.publishCode = sharedProductInvariant // the route reads back FREE
+		code, err := f.cmd.publishFirst(t.Context(), 0, 0xc0, policy, sharedImageTestInit)
+		if err != nil || code != sharedProductInvariant {
+			t.Fatalf("publish: %d %v, want INVARIANT", code, err)
+		}
 	})
 }

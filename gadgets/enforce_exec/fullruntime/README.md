@@ -1786,20 +1786,25 @@ timeout, a census refusal) is a reply with no error, so BPF undid it, and
 its staged object is released at once.
 
 A stage that fails (a refused command, or a context that ended during
-BEGIN, a WRITE or FINALIZE) aborts its object at once with a context of
+BEGIN, a WRITE or FINALIZE) frees its object at once with a context of
 its own, bounded by a short timeout, so the caller's ended context never
-leaves it LOADING. A BEGIN the kernel refused leaves the object FREE, and
-nothing is held. The image index does the same for its BEGIN: the
+leaves it held. The object's phase decides how: a LOADING one is aborted,
+and one whose FINALIZE ran before the context ended is READY, which ABORT
+refuses, so it is retired and reclaimed. A BEGIN the kernel refused leaves
+the object FREE, and nothing is held. A cleanup that fails never changes
+what a stage's or a publication's error is (`errors.Is`): it is added as
+text at most, so it cannot make a terminal error retryable. The image index does the same for its BEGIN: the
 set is tracked by its scope from BEGIN on, so a BEGIN whose call failed
 after the kernel ran it is found and discarded at once. Every discard of
 a failed build or publication (BEGIN, the ledger reservation, the keys,
 the publish) and of a recycle runs with a context of its own, bounded by
 the same timeout. If it fails, the set stays tracked with a fault, the
 slot's next build discards it first, and health reports it (Degraded)
-until it is released. Each stage, and a retry ticker of the publisher
-(stopped and joined by its Close), retry the discard of one faulted set
-at a time, at most every 30 s per set and bounded by the same timeout, so
-a one-time failure heals without a new build; health only reads. A set a
+until it is released. A retry ticker of the publisher (every 30 s, stopped
+and joined by its Close) retries the discard of every faulted set, each
+bounded by the same timeout, so a one-time failure heals without a new
+build. A stage never does, so one slot's cleanup cannot use up the
+deadline of another slot's publication; health only reads. A set a
 snapshot record references is a publication's: it is kept and not
 faulted. A discard derives the keys already deleted from the kernel's
 present count, never from a local tally, so a DELETE that ran in part
@@ -1808,14 +1813,14 @@ stopped. Health also reports any image descriptor in use that no ledger
 entry accounts for.
 
 **One writer per slot.** A first publication, a revision and a recycle of
-a slot each hold the slot's mutex from start to end, so they never overlap
-and one slot's image set has one writer at a time. A recycle therefore
-waits for a publication or a revision of its slot still in flight (the
-containerd lookup and the drain wait included), bounded only by that
-operation's context. The retry of a faulted set never waits: it skips a
-slot whose mutex is held and tries again later.
+a slot each hold the slot's lock from start to end, so they never overlap
+and one slot's image set has one writer at a time. Each waits for the lock
+only until its own context ends, and then returns that error without
+sending a command. The retry of a faulted set never waits: it skips a slot
+whose lock is held and tries again at the next tick, but while it runs an
+operation on that slot waits for it.
 
-If the abort of a failed stage itself fails, the object is kept as an orphan and
+If freeing the object of a failed stage itself fails, it is kept as an orphan and
 each later stage retries its release first: a LOADING orphan is aborted, a
 READY one retired and reclaimed. No policy object stays held for the
 node's life.
