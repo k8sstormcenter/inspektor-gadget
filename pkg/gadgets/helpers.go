@@ -17,7 +17,9 @@
 package gadgets
 
 import (
+	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -37,15 +39,149 @@ func CloseLink(l link.Link) link.Link {
 	return nil
 }
 
-var timeDiff time.Duration
+const (
+	bootOffsetRefreshInterval = 500 * time.Millisecond
+	bootOffsetDeadband        = time.Millisecond
+	bootOffsetMaxSlew         = 250 * time.Millisecond
+	bootOffsetSampleAttempts  = 3
+)
+
+type bootTimeMapping struct {
+	offsetNs int64
+	anchorTs int64
+	anchorW  int64
+}
+
+func (m *bootTimeMapping) eval(ts int64) int64 {
+	if m.anchorTs == 0 {
+		return ts + m.offsetNs
+	}
+	if ts <= m.anchorTs {
+		return m.anchorW - (m.anchorTs - ts)
+	}
+	ramp := m.anchorW + (ts-m.anchorTs)/2
+	target := ts + m.offsetNs
+	if target > ramp {
+		return target
+	}
+	return ramp
+}
+
+type bootTimeConverter struct {
+	wallNow func() int64
+	bootNow func() (int64, error)
+	mapping atomic.Pointer[bootTimeMapping]
+}
+
+func systemBootNow() (int64, error) {
+	var t unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &t); err != nil {
+		return 0, err
+	}
+	return t.Sec*1e9 + t.Nsec, nil
+}
+
+func systemWallNow() int64 {
+	return time.Now().UnixNano()
+}
+
+func (c *bootTimeConverter) sample(requireTight bool) (bootMid int64, offsetNs int64, ok bool, err error) {
+	for i := 0; i < bootOffsetSampleAttempts; i++ {
+		b1, e1 := c.bootNow()
+		if e1 != nil {
+			return 0, 0, false, e1
+		}
+		w := c.wallNow()
+		b2, e2 := c.bootNow()
+		if e2 != nil {
+			return 0, 0, false, e2
+		}
+		spread := b2 - b1
+		bootMid = b1 + spread/2
+		offsetNs = w - bootMid
+		if spread >= 0 && spread <= int64(bootOffsetDeadband) {
+			return bootMid, offsetNs, true, nil
+		}
+	}
+	if requireTight {
+		return 0, 0, false, nil
+	}
+	return bootMid, offsetNs, true, nil
+}
+
+func newBootTimeConverter(wallNow func() int64, bootNow func() (int64, error)) (*bootTimeConverter, error) {
+	c := &bootTimeConverter{
+		wallNow: wallNow,
+		bootNow: bootNow,
+	}
+	_, offsetNs, _, err := c.sample(false)
+	if err != nil {
+		return nil, err
+	}
+	c.mapping.Store(&bootTimeMapping{offsetNs: offsetNs})
+	return c, nil
+}
+
+func (c *bootTimeConverter) refresh() {
+	bootMid, measured, ok, err := c.sample(true)
+	if err != nil || !ok {
+		return
+	}
+	cur := c.mapping.Load()
+	delta := measured - cur.offsetNs
+	if delta > -int64(bootOffsetDeadband) && delta < int64(bootOffsetDeadband) {
+		if cur.anchorTs != 0 {
+			convDist := 2 * (cur.anchorW - (cur.anchorTs + cur.offsetNs))
+			if bootMid >= cur.anchorTs+convDist {
+				c.mapping.Store(&bootTimeMapping{offsetNs: cur.offsetNs})
+			}
+		}
+		return
+	}
+	if delta >= int64(bootOffsetDeadband) || delta < -int64(bootOffsetMaxSlew) {
+		c.mapping.Store(&bootTimeMapping{offsetNs: measured})
+		return
+	}
+	c.mapping.Store(&bootTimeMapping{
+		offsetNs: measured,
+		anchorTs: bootMid,
+		anchorW:  cur.eval(bootMid),
+	})
+}
+
+func (c *bootTimeConverter) startRefreshLoop(ctx context.Context, ticks <-chan time.Time) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticks:
+				c.refresh()
+			}
+		}
+	}()
+	return done
+}
+
+func (c *bootTimeConverter) wallTimeFromBootTime(ts uint64) types.Time {
+	if ts == 0 {
+		return types.Time(c.wallNow())
+	}
+	return types.Time(c.mapping.Load().eval(int64(ts)))
+}
+
+var defaultBootTimeConverter *bootTimeConverter
 
 func init() {
-	var t unix.Timespec
-	err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &t)
+	c, err := newBootTimeConverter(systemWallNow, systemBootNow)
 	if err != nil {
 		panic(err)
 	}
-	timeDiff = time.Duration(time.Now().UnixNano() - t.Sec*1000*1000*1000 - t.Nsec)
+	defaultBootTimeConverter = c
+	ticker := time.NewTicker(bootOffsetRefreshInterval)
+	defaultBootTimeConverter.startRefreshLoop(context.Background(), ticker.C)
 }
 
 // WallTimeFromBootTime converts a time from bpf_ktime_get_boot_ns() to the
@@ -67,10 +203,7 @@ func init() {
 // bpf_ktime_get_boot_ns was added in Linux 5.7. If not available and the BPF
 // program returns 0, just get the timestamp in userspace.
 func WallTimeFromBootTime(ts uint64) types.Time {
-	if ts == 0 {
-		return types.Time(time.Now().UnixNano())
-	}
-	return types.Time(time.Unix(0, int64(ts)).Add(timeDiff).UnixNano())
+	return defaultBootTimeConverter.wallTimeFromBootTime(ts)
 }
 
 // HasBpfKtimeGetBootNs returns true if bpf_ktime_get_boot_ns is available
