@@ -34,6 +34,7 @@
 package networktracer
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"syscall"
@@ -49,17 +50,29 @@ import (
 
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel -cc clang -cflags ${CFLAGS} dispatcher ./bpf/dispatcher.bpf.c -- -I./bpf/ -I../socketenricher/bpf
 
+const maxDetachedTombstones = 4096
+
+// ErrContainerDetached is returned when Attach or AttachContainer runs after a
+// matching Detach or DetachContainer has already been observed.
+var ErrContainerDetached = errors.New("container already detached")
+
+type detachedEntry struct {
+	key string
+	seq uint64
+}
+
 type attachment struct {
 	dispatcherObjs dispatcherObjects
 
 	sockFd int
 
-	// users keeps track of the users' pid that have called Attach(). This can
-	// happen for two reasons:
+	// users keeps track of the callers that have attached to this netns, keyed
+	// by container ID when available or by pid otherwise. This can happen for
+	// two reasons:
 	// 1. several containers in a pod (sharing the netns)
 	// 2. pods with networkHost=true
 	// In both cases, we want to attach the BPF program only once.
-	users map[uint32]struct{}
+	users map[string]struct{}
 }
 
 type Tracer[Event any] struct {
@@ -73,20 +86,95 @@ type Tracer[Event any] struct {
 	// value: Tracelet
 	attachments map[uint64]*attachment
 
+	// detached tracks keys for which Detach arrived before Attach (or after
+	// completion for unique container IDs), bounded by maxDetachedTombstones
+	// in FIFO eviction order via detachedRing.
+	detached     map[string]uint64
+	detachedRing [maxDetachedTombstones]detachedEntry
+	detachedHead int
+	detachedSeq  uint64
+
 	eventHandler func(ev *Event)
 
-	// mu protects attachments from concurrent access
-	// AttachContainer and DetachContainer can be called in parallel
+	// Optional test hooks; nil in production.
+	getNetNsFn          func(int) (uint64, error)
+	newAttachmentFn     func(key string, pid uint32, netns uint64) (*attachment, error)
+	releaseAttachmentFn func(netns uint64, a *attachment)
+
+	// mu protects attachments and detached tombstone state from concurrent access.
+	// AttachContainer and DetachContainer can be called in parallel.
 	mu sync.Mutex
 }
 
+func pidUserKey(pid uint32) string {
+	return fmt.Sprintf("pid:%d", pid)
+}
+
+func containerUserKey(container *containercollection.Container) (key string, pid uint32, isContainerID bool) {
+	pid = container.ContainerPid()
+	if container.Runtime.ContainerID != "" {
+		return "cid:" + container.Runtime.ContainerID, pid, true
+	}
+	return pidUserKey(pid), pid, false
+}
+
+func (t *Tracer[Event]) recordDetachedLocked(key string) {
+	if t.detached == nil {
+		t.detached = make(map[string]uint64)
+	}
+	t.detachedSeq++
+	seq := t.detachedSeq
+
+	old := t.detachedRing[t.detachedHead]
+	if old.key != "" && t.detached[old.key] == old.seq {
+		delete(t.detached, old.key)
+	}
+	t.detachedRing[t.detachedHead] = detachedEntry{key: key, seq: seq}
+	t.detachedHead = (t.detachedHead + 1) % maxDetachedTombstones
+	t.detached[key] = seq
+}
+
+func (t *Tracer[Event]) checkDetachedLocked(key string, isContainerID bool) bool {
+	if _, ok := t.detached[key]; !ok {
+		return false
+	}
+	if !isContainerID {
+		// Consume pid-based tombstones once so later PID reuse can attach.
+		delete(t.detached, key)
+	}
+	return true
+}
+
+func (t *Tracer[Event]) getNetNs(pid int) (uint64, error) {
+	if t.getNetNsFn != nil {
+		return t.getNetNsFn(pid)
+	}
+	return containerutils.GetNetNs(pid)
+}
+
+func (t *Tracer[Event]) createAttachment(key string, pid uint32, netns uint64) (*attachment, error) {
+	if t.newAttachmentFn != nil {
+		return t.newAttachmentFn(key, pid, netns)
+	}
+	return t.newAttachment(key, pid, netns)
+}
+
+func (t *Tracer[Event]) release(netns uint64, a *attachment) {
+	if t.releaseAttachmentFn != nil {
+		t.releaseAttachmentFn(netns, a)
+		return
+	}
+	t.releaseAttachment(netns, a)
+}
+
 func (t *Tracer[Event]) newAttachment(
+	key string,
 	pid uint32,
 	netns uint64,
 ) (_ *attachment, err error) {
 	a := &attachment{
 		sockFd: -1,
-		users:  map[uint32]struct{}{pid: {}},
+		users:  map[string]struct{}{key: {}},
 	}
 	defer func() {
 		if err != nil {
@@ -155,19 +243,27 @@ func (t *Tracer[Event]) AttachProg(prog *ebpf.Program) error {
 }
 
 func (t *Tracer[Event]) Attach(pid uint32) error {
+	return t.attach(pidUserKey(pid), pid, false)
+}
+
+func (t *Tracer[Event]) attach(key string, pid uint32, isContainerID bool) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	netns, err := containerutils.GetNetNs(int(pid))
+	if t.checkDetachedLocked(key, isContainerID) {
+		return fmt.Errorf("attaching pid %d (%s): %w", pid, key, ErrContainerDetached)
+	}
+
+	netns, err := t.getNetNs(int(pid))
 	if err != nil {
 		return fmt.Errorf("getting network namespace of pid %d: %w", pid, err)
 	}
 	if a, ok := t.attachments[netns]; ok {
-		a.users[pid] = struct{}{}
+		a.users[key] = struct{}{}
 		return nil
 	}
 
-	a, err := t.newAttachment(pid, netns)
+	a, err := t.createAttachment(key, pid, netns)
 	if err != nil {
 		return fmt.Errorf("creating network tracer attachment for pid %d: %w", pid, err)
 	}
@@ -177,32 +273,44 @@ func (t *Tracer[Event]) Attach(pid uint32) error {
 }
 
 func (t *Tracer[Event]) AttachContainer(container *containercollection.Container) error {
-	return t.Attach(container.ContainerPid())
+	key, pid, isContainerID := containerUserKey(container)
+	return t.attach(key, pid, isContainerID)
 }
 
 func (t *Tracer[Event]) DetachContainer(container *containercollection.Container) error {
-	return t.Detach(container.ContainerPid())
+	key, pid, isContainerID := containerUserKey(container)
+	return t.detach(key, pid, isContainerID)
 }
 
 func (t *Tracer[Event]) releaseAttachment(netns uint64, a *attachment) {
-	unix.Close(a.sockFd)
+	if a.sockFd >= 0 {
+		unix.Close(a.sockFd)
+	}
 	a.dispatcherObjs.Close()
 	delete(t.attachments, netns)
 }
 
 func (t *Tracer[Event]) Detach(pid uint32) error {
+	return t.detach(pidUserKey(pid), pid, false)
+}
+
+func (t *Tracer[Event]) detach(key string, pid uint32, isContainerID bool) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	for netns, a := range t.attachments {
-		if _, ok := a.users[pid]; ok {
-			delete(a.users, pid)
+		if _, ok := a.users[key]; ok {
+			delete(a.users, key)
 			if len(a.users) == 0 {
-				t.releaseAttachment(netns, a)
+				t.release(netns, a)
+			}
+			if isContainerID {
+				t.recordDetachedLocked(key)
 			}
 			return nil
 		}
 	}
+	t.recordDetachedLocked(key)
 	return fmt.Errorf("pid %d is not attached", pid)
 }
 
@@ -217,8 +325,12 @@ func (t *Tracer[Event]) Close() {
 		t.collection.Close()
 	}
 	for key, l := range t.attachments {
-		t.releaseAttachment(key, l)
+		t.release(key, l)
 	}
+	clear(t.detached)
+	t.detachedRing = [maxDetachedTombstones]detachedEntry{}
+	t.detachedHead = 0
+	t.detachedSeq = 0
 	if t.dispatcherMap != nil {
 		t.dispatcherMap.Close()
 	}
